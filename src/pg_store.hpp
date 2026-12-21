@@ -1,0 +1,28 @@
+#pragma once
+
+#include "create_tenant.hpp"
+
+class PgStore final : public TransactionFactory {
+public:
+    std::unique_ptr<UnitOfWork> begin() override;
+};
+
+#include "add_member.hpp"
+
+// 同一 PostgreSQL 适配器的成员管理入口。begin() 的返回类型与建企业用例不同。
+class PgMembershipStore final : public MembershipStore {
+public:
+    std::unique_ptr<MembershipWork> begin() override;
+};
+
+enum class DissolveResult { Accepted, Missing, Forbidden };
+DissolveResult dissolve_tenant(std::int64_t tenant_id, std::int64_t actor_id);
+// 一次事务最多处理一家企业的一批成员。下一轮按数据库中持久化的状态继续。
+void clean_tenant_batch();
+
+#include "folder.hpp"
+
+std::unique_ptr<FolderWork> begin_folder(FolderTarget target);
+// 只有本企业管理员可设置显式权限。inherit 删除本层配置，恢复从祖先继承。
+enum class AclResult { Updated, Hidden, Forbidden };
+AclResult set_folder_acl(FolderTarget target, std::int64_t user, const std::string& permission);

@@ -1,0 +1,7 @@
+#pragma once
+// 编译期嵌入已验收的 SQL。服务运行目录变化时不依赖相对文件路径。
+namespace folder_sql {
+inline constexpr char read[] = R"sql(@read_folder@)sql";
+inline constexpr char insert[] = R"sql(@create_child@)sql";
+inline constexpr char access[] = R"sql(@folder_access@)sql";
+}

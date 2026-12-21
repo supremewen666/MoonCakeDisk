@@ -1,0 +1,30 @@
+# 个人会话、助教交接与本地解题补丁。课程讲义、设计文档和验收代码保留在仓库中。
+/SESSION.md
+/docs/handoff-level-*.md
+/docs/stage-*.patch
+
+# CMake 构建产物与个人预设。共享的 CMakePresets.json 需要提交。
+/build/
+/cmake-build-*/
+/CMakeUserPresets.json
+/compile_commands.json
+
+# 验收工具的本地依赖与缓存。保留 package-lock.json 以便复现环境。
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+
+# 本地配置与签名私钥。保留环境变量示例及测试用公钥。
+.env
+.env.*
+!.env.example
+*.key
+*.private.pem
+private*.pem
+*_private.pem
+
+# 操作系统和编辑器临时文件
+.DS_Store
+.idea/
+*.swp

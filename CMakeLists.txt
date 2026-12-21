@@ -1,0 +1,62 @@
+cmake_minimum_required(VERSION 3.21)
+project(MoonCakeDisk LANGUAGES CXX)
+
+include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+set(JWT_BUILD_EXAMPLES OFF)
+FetchContent_Declare(jwt_cpp
+    URL https://codeload.github.com/Thalhammer/jwt-cpp/tar.gz/refs/tags/v0.7.3
+    URL_HASH SHA256=d24f49f05e18f283935f511af0f62f73a042d512123a1865a8ce929f56a52735
+    DOWNLOAD_NAME jwt-cpp-0.7.3.tar.gz
+    TLS_VERIFY ON
+)
+FetchContent_MakeAvailable(jwt_cpp)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(mooncake_auth src/jwt_token_verifier.cpp)
+target_link_libraries(mooncake_auth PUBLIC jwt-cpp::jwt-cpp)
+
+find_package(Drogon CONFIG REQUIRED)
+if(APPLE AND NOT PostgreSQL_ROOT)
+    find_program(PG_CONFIG pg_config HINTS /opt/homebrew/opt/postgresql@17/bin /usr/local/opt/postgresql@17/bin)
+    if(PG_CONFIG)
+        execute_process(COMMAND ${PG_CONFIG} --includedir OUTPUT_VARIABLE PostgreSQL_INCLUDE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+        execute_process(COMMAND ${PG_CONFIG} --libdir OUTPUT_VARIABLE pg_libdir OUTPUT_STRIP_TRAILING_WHITESPACE)
+        find_library(PostgreSQL_LIBRARY pq HINTS "${pg_libdir}")
+    endif()
+endif()
+find_package(PostgreSQL REQUIRED)
+# 直接复用第 1 关 SQL，修改 SQL 后自动重新生成头文件。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    sql/003_read_folder.sql sql/004_create_child.sql sql/008_folder_access.sql)
+file(READ sql/003_read_folder.sql read_folder)
+file(READ sql/004_create_child.sql create_child)
+file(READ sql/008_folder_access.sql folder_access)
+configure_file(src/folder_sql.hpp.in folder_sql.hpp @ONLY)
+add_executable(mooncakedisk src/main.cpp src/create_tenant.cpp src/pg_store.cpp src/folder.cpp)
+target_include_directories(mooncakedisk PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mooncakedisk PRIVATE mooncake_auth Drogon::Drogon PostgreSQL::PostgreSQL)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5)
+        add_test(NAME http_${stage}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/course/check_http.py"
+                    $<TARGET_FILE:mooncakedisk> ${stage})
+        set_tests_properties(http_${stage} PROPERTIES TIMEOUT 90)
+    endforeach()
+
+    add_executable(check_jwt_dependency tools/course/check_jwt_dependency.cpp)
+    target_link_libraries(check_jwt_dependency PRIVATE jwt-cpp::jwt-cpp)
+    add_test(NAME jwt_dependency COMMAND check_jwt_dependency)
+
+    add_executable(check_jwt_verifier tools/course/check_jwt_verifier.cpp)
+    target_link_libraries(check_jwt_verifier PRIVATE mooncake_auth)
+    add_test(NAME jwt_verifier COMMAND check_jwt_verifier)
+endif()

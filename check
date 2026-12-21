@@ -1,0 +1,103 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "${1:-}" in
+    2.5)
+        # 保留之前的 SQL 和 HTTP 回归，再用隔离的临时库验证删除协议。
+        case "${2:-}" in
+            hint|hint2) echo '提示 1：找出创建子目录与删除父目录都能锁住的已有记录。' ;;
+        esac
+        if [ "${2:-}" = hint2 ]; then echo '提示 2：两条路径共用 FOR UPDATE，等待后另起语句判断是否为空。'; fi
+        ./check 2.4
+        exec ctest --preset dev -R '^http_2[.]5$' --no-tests=error -V ;;
+    2.4)
+        case "${2:-}" in
+            hint|hint2) echo '提示 1：普通成员沿祖先链取最严格的授权，管理员仍须属于目标企业。' ;;
+        esac
+        if [ "${2:-}" = hint2 ]; then echo '提示 2：先锁父行，再查同名目录，复用时重新检查目标目录权限。'; fi
+        ./check 2.3
+        exec ctest --preset dev -R '^http_2[.]4$' --no-tests=error -V ;;
+    2.3|2.3d|2.3e)
+        case "${2:-}" in
+            hint|hint2) echo '提示 1：先锁 active 企业，再查操作者并保护角色行。' ;;
+        esac
+        if [ "${2:-}" = hint2 ]; then echo '提示 2：添加用 FOR SHARE，解散用 FOR UPDATE，核对 pg_blocking_pids。'; fi
+        ./check 2.3c
+        exec ctest --preset dev -R '^http_2[.]3$' --no-tests=error -V ;;
+    2.3c)
+        case "${2:-}" in
+            hint|hint2) echo '提示 1：区分 actor_id 与 target_user_id。锁住 URL 指定的企业后，再查操作者角色。' ;;
+        esac
+        if [ "${2:-}" = hint2 ]; then
+            echo '提示 2：用 std::unexpected 返回业务错误。find_role 为空或不是 admin 时提前返回。try_insert 为 false 时不要提交。'
+        fi
+        mkdir -p build/course
+        "${CXX:-c++}" -std=c++23 tools/course/check_add_member.cpp -o build/course/check_add_member
+        build/course/check_add_member
+        exec ./check 2.2 ;;
+    2.1e|2.1f|2.1g|2.2)
+        case "$1" in
+            2.1e) first="先用 /health 验证监听地址和路由"; second="构造验证器时从 MCD_PUBLIC_KEY 读取公钥" ;;
+            2.1f) first="Filter 只调用一次拒绝或放行回调"; second="身份按值放进请求 attributes，认证失败返回 401" ;;
+            2.1g) first="从请求上下文读取认证身份"; second="以 JSON 整数返回 user_id，不能信任请求参数" ;;
+            2.2) first="两个仓储共用工作单元"; second="检查第二次写入前的触发器和回滚后的两表计数" ;;
+        esac
+        case "${2:-}" in hint|hint2) echo "提示 1：$first" ;; esac
+        if [ "${2:-}" = hint2 ]; then echo "提示 2：$second"; fi
+        if [ "$1" = 2.2 ]; then ./check; fi
+        ./check 2.1d
+        ctest --preset dev -R "^http_$1$" --no-tests=error -V
+        exit 0 ;;
+esac
+if [ "${1:-}" = "2.1d" ]; then
+    case "${2:-}" in
+        hint|hint2) echo '提示 1：固定 RS256 和可信公钥，验证签名后再读取身份。' ;;
+    esac
+    if [ "${2:-}" = "hint2" ]; then
+        echo '提示 2：检查 iss、aud、exp，用 from_chars 完整解析正整数 sub。'
+    fi
+    ./check 2.1c
+    ctest --preset dev -R '^jwt_verifier$' --no-tests=error -V
+    echo '通过 2.1d · 下一步 2.1e 接入 Drogon。'
+    exit 0
+fi
+if [ "${1:-}" = "2.1c" ]; then
+    case "${2:-}" in
+        hint|hint2) echo '提示 1：首次配置需要下载 jwt-cpp，并找到 OpenSSL 开发库。' ;;
+    esac
+    if [ "${2:-}" = "hint2" ]; then
+        echo '提示 2：可用 cmake --preset dev -DOPENSSL_ROOT_DIR=/path/to/openssl 指定安装目录。'
+    fi
+    ./check 2.1b
+    cmake --preset dev -DBUILD_TESTING=ON
+    cmake --build --preset dev
+    ctest --preset dev -R '^jwt_dependency$'
+    echo '通过 2.1c · jwt-cpp 与 OpenSSL 可用。下一步接入真实 TokenVerifier。'
+    exit 0
+fi
+if [ "${1:-}" = "2.1b" ]; then
+    case "${2:-}" in
+        hint|hint2) echo '提示 1：verify 同步借用凭证，返回值独立保存身份或错误。' ;;
+    esac
+    if [ "${2:-}" = "hint2" ]; then
+        echo '提示 2：用 std::get_if<AuthIdentity>(&result) 检查成功分支，失败时读取 AuthError。'
+    fi
+    ./check 2.1a
+    "${CXX:-c++}" -std=c++23 tools/course/check_token_verifier.cpp -o build/course/check_token_verifier
+    exec build/course/check_token_verifier
+fi
+if [ "${1:-}" = "2.1a" ]; then
+    case "${2:-}" in
+        hint|hint2) echo '提示 1：先找到方案名和凭证之间的第一个空格，再检查方案名。' ;;
+    esac
+    if [ "${2:-}" = "hint2" ]; then
+        echo '提示 2：用 find_first_not_of 跳过分隔空格，再用 substr 和 find_first_of 检查剩余内容。'
+    fi
+    mkdir -p build/course
+    "${CXX:-c++}" -std=c++23 tools/course/check_bearer.cpp -o build/course/check_bearer
+    exec build/course/check_bearer
+fi
+if [ ! -d tools/course/node_modules/@electric-sql/pglite ]; then
+    npm ci --prefix tools/course --ignore-scripts --no-audit --no-fund
+fi
+exec node tools/course/check.mjs "$@"
