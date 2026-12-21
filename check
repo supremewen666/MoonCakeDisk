@@ -2,6 +2,13 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    3.1)
+        case "${2:-}" in
+            hint|hint2) echo '提示 1：区分逻辑片和一次写入拥有的对象。' ;;
+        esac
+        if [ "${2:-}" = hint2 ]; then echo '提示 2：插入冲突后换新快照，比较实际长度和服务端摘要。'; fi
+        ./check 2.5
+        exec ctest --preset dev -R '^http_3[.]1$' --no-tests=error -V ;;
     2.5)
         # 保留之前的 SQL 和 HTTP 回归，再用隔离的临时库验证删除协议。
         case "${2:-}" in

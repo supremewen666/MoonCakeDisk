@@ -193,7 +193,8 @@ public:
 };
 
 // 一个请求只使用一条连接。ID 来自已校验的 URL 和认证上下文，全部通过参数绑定。
-class PgFolderWork final : public PgWork, public FolderWork {
+class PgFolderWork : public PgWork, public FolderWork {
+protected:
     const FolderTarget target_;
     const std::string tenant_, actor_;
     bool admin_ = false;
@@ -204,6 +205,10 @@ public:
     void commit() override { PgWork::commit(); }
 
     std::optional<Folder> locate(bool for_update) override {
+        return locate_at(target_.id, for_update);
+    }
+
+    std::optional<Folder> locate_at(std::optional<std::int64_t> id, bool for_update) {
         if (!lock_tenant(target_.tenant)) return std::nullopt;
         const auto role = find_role(target_.tenant, target_.actor);
         if (role != "admin" && role != "member") return std::nullopt;
@@ -211,11 +216,11 @@ public:
 
         // root 是路由别名。普通读取无需独占锁；创建和删除都先锁住 URL 对应的行。
         Result row(nullptr, PQclear);
-        if (target_.id) {
+        if (id) {
             row = execute(for_update
                 ? "SELECT id FROM folders WHERE tenant_id=$1 AND id=$2 FOR UPDATE"
                 : "SELECT id FROM folders WHERE tenant_id=$1 AND id=$2 FOR SHARE",
-                {tenant_.c_str(), std::to_string(*target_.id).c_str()});
+                {tenant_.c_str(), std::to_string(*id).c_str()});
         } else {
             row = execute(for_update
                 ? "SELECT id FROM folders WHERE tenant_id=$1 AND parent_id IS NULL FOR UPDATE"
@@ -294,6 +299,108 @@ public:
         return AclResult::Updated;
     }
 };
+// 沿用目录事务的锁顺序。会话参数不可变，先按租户和主体读取目录编号，随后锁定并复核目录。
+// 目录行已消失即视作失效。新建同名目录有新 ID，不能重新激活旧会话。
+class PgUploadWork final : public PgFolderWork {
+    const std::string upload_;
+
+    std::optional<UploadLayout> lookup() {
+        auto row = execute("SELECT folder_id,filename,file_size_bytes,part_size_bytes FROM upload_sessions "
+                           "WHERE tenant_id=$1 AND upload_id=$2 AND user_id=$3",
+                           {tenant_.c_str(), upload_.c_str(), actor_.c_str()});
+        if (!PQntuples(row.get())) return std::nullopt;
+        return UploadLayout{std::stoll(PQgetvalue(row.get(),0,0)), PQgetvalue(row.get(),0,1),
+                            std::stoll(PQgetvalue(row.get(),0,2)), std::stoll(PQgetvalue(row.get(),0,3))};
+    }
+
+    std::optional<UploadError> authorize(std::int64_t folder, bool write) {
+        if (!locate_at(folder, false)) return UploadError::Hidden;
+        auto denied = check_access(folder, write);
+        if (!denied) return std::nullopt;
+        if (*denied == FolderError::ReadOnly) return UploadError::ReadOnly;
+        return UploadError::Hidden;
+    }
+
+    // 数据库时钟决定期限。只看首次插入的时间，GET 和冲突重放不会刷新空闲期。
+    bool expired() {
+        auto row = execute(R"SQL(
+            SELECT clock_timestamp() >= LEAST(s.created_at + interval '168 hours',
+                COALESCE((SELECT max(p.stored_at) FROM upload_parts p
+                          WHERE p.tenant_id=s.tenant_id AND p.upload_id=s.upload_id),
+                         s.created_at) + interval '24 hours')
+            FROM upload_sessions s WHERE s.tenant_id=$1 AND s.upload_id=$2
+        )SQL", {tenant_.c_str(), upload_.c_str()});
+        return !PQntuples(row.get()) || PQgetvalue(row.get(),0,0)[0] == 't';
+    }
+
+public:
+    explicit PgUploadWork(const UploadTarget& target)
+        : PgFolderWork({target.tenant,target.actor,std::nullopt}), upload_(target.id) {}
+
+    std::expected<UploadLayout, UploadError> existing(bool write) {
+        auto layout = lookup();
+        if (!layout) return std::unexpected(UploadError::Hidden);
+        if (auto error = authorize(layout->folder, write)) return std::unexpected(*error);
+        if (expired()) return std::unexpected(UploadError::Expired);
+        return *layout;
+    }
+
+    ProgressResult progress(const std::optional<UploadLayout>& create) {
+        bool created = false;
+        if (create) {
+            if (auto error = authorize(create->folder, true)) return std::unexpected(*error);
+            auto row = execute("INSERT INTO upload_sessions(tenant_id,upload_id,user_id,folder_id,"
+                               "filename,file_size_bytes,part_size_bytes) VALUES($1,$2,$3,$4,$5,$6,$7) "
+                               "ON CONFLICT (tenant_id,upload_id) DO NOTHING RETURNING upload_id",
+                               {tenant_.c_str(), upload_.c_str(), actor_.c_str(),
+                                std::to_string(create->folder).c_str(), create->filename.c_str(),
+                                std::to_string(create->bytes).c_str(), std::to_string(create->part_bytes).c_str()});
+            created = PQntuples(row.get()) == 1;
+        }
+        // 插入冲突可能等待对方提交，换一条语句获取新快照。检查所有权后才能返回冲突详情。
+        // 首次创建已持有目标目录的共享锁，直接复用刚写入的布局。
+        auto layout = created ? std::expected<UploadLayout, UploadError>(*create) : existing(create.has_value());
+        if (!layout) return std::unexpected(layout.error());
+        if (create && *layout != *create) return std::unexpected(UploadError::Conflict);
+
+        // 片数、长度和缺口全部来自同一次查询，避免 READ COMMITTED 下三次查询读到不同进度。
+        auto parts = execute("SELECT part_number,size_bytes FROM upload_parts WHERE tenant_id=$1 AND upload_id=$2",
+                             {tenant_.c_str(), upload_.c_str()});
+        UploadProgress result{*layout,created,0,{}};
+        std::vector<bool> received(layout->count());
+        for (int i = 0; i < PQntuples(parts.get()); ++i) {
+            received.at(std::stoi(PQgetvalue(parts.get(),i,0))) = true;
+            result.received_bytes += std::stoll(PQgetvalue(parts.get(),i,1));
+        }
+        for (int i = 0; i < layout->count(); ++i) {
+            if (!received[i]) result.missing.push_back(i);
+        }
+        commit();
+        return result;
+    }
+
+    PartResult record(const std::string& number, const std::string& size,
+                      const std::string& digest, const std::string& object) {
+        auto layout = existing(true);
+        if (!layout) return std::unexpected(layout.error());
+        auto row = execute("INSERT INTO upload_parts(tenant_id,upload_id,part_number,size_bytes,sha256,object_id) "
+                           "VALUES($1,$2,$3,$4,decode($5,'hex'),$6) "
+                           "ON CONFLICT (tenant_id,upload_id,part_number) DO NOTHING RETURNING object_id",
+                           {tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str(),digest.c_str(),object.c_str()});
+        const bool created = PQntuples(row.get()) == 1;
+        if (!created) {
+            auto same = execute("SELECT 1 FROM upload_parts WHERE tenant_id=$1 AND upload_id=$2 "
+                                "AND part_number=$3 AND size_bytes=$4 AND sha256=decode($5,'hex')",
+                                {tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str(),digest.c_str()});
+            if (!PQntuples(same.get())) return std::unexpected(UploadError::Conflict);
+        }
+        // 提交前完成可能分配内存的结果构造，提交成功后只移动已有结果。
+        StoredPart result{digest,created};
+        // 冲突重放没有业务写入，作用域结束自动释放读锁。
+        if (created) commit();
+        return result;
+    }
+};
 }  // namespace
 
 std::unique_ptr<UnitOfWork> PgStore::begin() {
@@ -318,4 +425,17 @@ std::unique_ptr<FolderWork> begin_folder(FolderTarget target) {
 
 AclResult set_folder_acl(FolderTarget target, std::int64_t user, const std::string& permission) {
     return PgFolderWork(target).configure(user, permission);
+}
+
+ProgressResult upload_session(const UploadTarget& target, const std::optional<UploadLayout>& create) {
+    return PgUploadWork(target).progress(create);
+}
+
+std::expected<UploadLayout, UploadError> writable_upload(const UploadTarget& target) {
+    return PgUploadWork(target).existing(true);
+}
+
+PartResult register_part(const UploadTarget& target, int number, std::int64_t bytes,
+                         const std::string& digest, const std::string& object_id) {
+    return PgUploadWork(target).record(std::to_string(number), std::to_string(bytes), digest, object_id);
 }

@@ -38,14 +38,15 @@ file(READ sql/003_read_folder.sql read_folder)
 file(READ sql/004_create_child.sql create_child)
 file(READ sql/008_folder_access.sql folder_access)
 configure_file(src/folder_sql.hpp.in folder_sql.hpp @ONLY)
-add_executable(mooncakedisk src/main.cpp src/create_tenant.cpp src/pg_store.cpp src/folder.cpp)
+add_executable(mooncakedisk src/main.cpp src/create_tenant.cpp src/pg_store.cpp src/folder.cpp
+    src/upload.cpp src/upload_http.cpp)
 target_include_directories(mooncakedisk PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(mooncakedisk PRIVATE mooncake_auth Drogon::Drogon PostgreSQL::PostgreSQL)
 
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-    foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5)
+    foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5 3.1)
         add_test(NAME http_${stage}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/course/check_http.py"
                     $<TARGET_FILE:mooncakedisk> ${stage})
