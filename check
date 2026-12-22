@@ -2,6 +2,13 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    3.1)
+        case "${2:-}" in
+            hint|hint2) echo '提示 1：区分逻辑片和一次写入拥有的对象。' ;;
+        esac
+        if [ "${2:-}" = hint2 ]; then echo '提示 2：插入冲突后换新快照，比较实际长度和服务端摘要。'; fi
+        ./check 2.5
+        exec ctest --preset dev -R '^http_3[.]1$' --no-tests=error -V ;;
     2.5)
         # 保留之前的 SQL 和 HTTP 回归，再用隔离的临时库验证删除协议。
         case "${2:-}" in
@@ -97,6 +104,12 @@ if [ "${1:-}" = "2.1a" ]; then
     "${CXX:-c++}" -std=c++23 tools/course/check_bearer.cpp -o build/course/check_bearer
     exec build/course/check_bearer
 fi
+# 只有第 1 关的入口和提示可以落到 SQL 检查器，避免未接入的关卡误报通过。
+case "${1:-}" in
+    ""|hint|hint2) ;;
+    *) echo "未知或尚未接入的关卡：$1，请核对 ARCHITECTURE.md 和 check。" >&2
+       exit 2 ;;
+esac
 if [ ! -d tools/course/node_modules/@electric-sql/pglite ]; then
     npm ci --prefix tools/course --ignore-scripts --no-audit --no-fund
 fi

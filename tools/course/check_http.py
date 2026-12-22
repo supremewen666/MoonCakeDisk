@@ -1,5 +1,7 @@
 """Black-box acceptance. All keys, sockets, data and logs belong to this run."""
 import base64
+import hashlib
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
@@ -43,7 +45,7 @@ def token(key, **changes):
 
 @contextlib.contextmanager
 def postgres(tmp, env):
-    if STAGE not in ("2.2", "2.3", "2.4", "2.5"):
+    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1"):
         yield None
         return
     pg = shutil.which("pg_config")
@@ -80,6 +82,8 @@ def postgres(tmp, env):
         sql.gate = gate
         for script in ["001_create_tenant_members.sql", "005_create_tenants.sql", "006_tenant_lifecycle.sql", "007_folders.sql"]:
             sql((ROOT / "sql" / script).read_text())
+        if STAGE == "3.1":
+            sql((ROOT / "sql/009_uploads.sql").read_text())
         yield sql
     finally:
         run(*ctl, "-m", "fast", "stop", env=env)
@@ -416,7 +420,212 @@ def check_deletion(sql, admin, member, other, base, first, foreign, child, acl):
     print("通过 2.5 · D 权限、根保护、非空冲突、双向提交与双向回滚、引用完整性")
 
 
-def check_api(server, key, other_key, sql):
+def check_uploads(server, sql, auth, key):
+    """3.1 真实 HTTP 和 PostgreSQL。所有对象、令牌、触发器都属于本次临时库。"""
+    base = "/api/v1/tenants/1"
+    root = base + "/folders/root"
+    folder = request(root + "/children", 201, auth, {"name": "uploads"})["id"]
+    session = base + "/uploads/" + str(uuid.uuid4())
+    other = base + "/uploads/" + str(uuid.uuid4())
+    layout = dict(folder_id=folder, filename="report.pdf", file_size_bytes=10, part_size_bytes=4)
+    binary = "application/octet-stream"
+    member = "Bearer " + token(key, sub="91")
+    request(base + "/members", 201, auth, {"user_id": 91, "role": "member"})
+
+    def create(path, expected=201, data=layout, owner=auth):
+        return request(path, expected, owner, data, method="PUT")
+
+    def put(path, index, data, expected=201, owner=auth):
+        return request(f"{path}/parts/{index}", expected, owner, data, binary, "PUT")
+
+    def progress(path, missing, size, owner=auth):
+        data = request(path, 200, owner)["data"]
+        require(data["missing_parts"] == missing and data["received_bytes"] == size and
+                data["received_parts"] == data["total_parts"] - len(missing) and
+                data["status"] == ("uploading" if missing else "received"), f"进度不一致 {data}")
+
+    def objects():
+        # 从数据库读取引用，逐个对照磁盘字节。能发现文件被覆盖、指针悬空和失败对象泄漏。
+        rows = sql("SELECT object_id,size_bytes,encode(sha256,'hex') FROM upload_parts").splitlines()
+        require(len(rows) == len(list(storage.iterdir())), "检查 src/upload.cpp 的临时对象清理")
+        for row in rows:
+            name, size, digest = row.split("|")
+            body = (storage / name).read_bytes()
+            require(len(body) == int(size) and hashlib.sha256(body).hexdigest() == digest, "对象内容损坏")
+
+    request(session, 401)
+    create(session, 400, dict(layout, user_id=91))
+    create(session, 400, dict(layout, part_size_bytes=0))
+    create(session, 400, dict(layout, file_size_bytes=4*65536+1))
+    create(session)
+    create(session, 200)
+    create(session, 409, dict(layout, filename="different"))
+    create(other)
+    request(session, 404, member)
+    create(session, 404, owner=member)
+    put(session, 0, b"fake", 404, member)
+    # 2.2 的回滚会消耗序列值，测试必须读取实际第二家企业的编号。
+    second_id = int(sql("SELECT tenant_id FROM tenants WHERE tenant_id<>1 AND name<>'second'"))
+    cross = session.replace("/tenants/1/", f"/tenants/{second_id}/")
+    request(cross, 404, auth)
+    put(cross, 0, b"fake", 404)
+    # 同一操作者在另一个租户复用 UUID，两个租户的进度仍应独立。
+    second = request(f"/api/v1/tenants/{second_id}/folders/root", 200, auth)["id"]
+    create(cross, data=dict(layout, folder_id=second))
+    put(cross, 1, b"fork")
+    progress(cross, [0,2], 4)
+    put(session, 3, b"0000", 400)
+    put(session, 0, b"abc", 400)
+    put(session, 2, b"abc", 400)
+    request(session + "/parts/1", 415, auth, b"abcd", method="PUT")
+    request("/api/v1/tenants", 413, auth, b"x"*8193)
+    progress(session, [0,1,2], 0)
+
+    # 末片先到。客户端关闭连接且不读响应，用另一条连接确认实际提交后才重连。
+    put(session, 2, b"zz")
+    start = time.monotonic()
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+        sock.sendall((f"PUT {session}/parts/0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\n"
+                      f"Content-Type: {binary}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").encode()
+                     + b"a\x00bc")
+        await_sql(sql, "SELECT 1 FROM upload_parts WHERE part_number=0")
+    progress(session, [1], 6)
+    print(f"3.1 · 单实例 Part 0 提交后丢弃响应，重连确认进度耗时 {time.monotonic()-start:.3f}s")
+    put(session, 0, b"a\x00bc", 200)
+    put(session, 0, b"xxxx", 409)
+    progress(other, [0,1,2], 0)
+
+    # 首个 INSERT 已占用唯一键时停住。race 通过 pg_blocking_pids 证明第二条连接真的在等待。
+    sql("""CREATE FUNCTION pause_part() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+               PERFORM pg_advisory_xact_lock(2304);
+               RETURN NEW;
+           END $$;
+           CREATE TRIGGER pause AFTER INSERT ON upload_parts FOR EACH ROW EXECUTE FUNCTION pause_part()""")
+    race(sql, lambda: put(session, 1, b"1111"), lambda: put(session, 1, b"2222", 409))
+    race(sql, lambda: put(other, 1, b"1111"), lambda: put(other, 1, b"1111", 200))
+    sql("DROP TRIGGER pause ON upload_parts")
+    progress(session, [], 10)
+    progress(other, [0,2], 4)
+    put(session, 1, b"1111", 200)
+    objects()
+    print("3.1 · 乱序、独立会话、同号同内容及异内容竞争通过")
+
+    # 故意让存储根目录不可用，然后在对象已落盘后使 SQL 失败。序列能跨回滚证明注入发生。
+    storage.rename(tmp / "offline")
+    try:
+        put(other, 0, b"0000", 503)
+    finally:
+        (tmp / "offline").rename(storage)
+    sql("""CREATE SEQUENCE part_fault;
+           CREATE FUNCTION fail_part() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+               PERFORM nextval('part_fault');
+               RAISE EXCEPTION 'injected';
+           END $$;
+           CREATE TRIGGER fail AFTER INSERT ON upload_parts FOR EACH ROW EXECUTE FUNCTION fail_part()""")
+    put(other, 0, b"0000", 503)
+    require(sql("SELECT is_called FROM part_fault") == "t", "未触发落盘后的数据库故障")
+    sql("DROP TRIGGER fail ON upload_parts")
+    progress(other, [0,2], 4)
+    objects()
+    put(other, 0, b"0000")
+
+    # 修改隔离夹具的时间戳，避免真实等待七天。检查成功重试不续期及硬上限。
+    uid = other.rsplit("/", 1)[1]
+    sql(f"UPDATE upload_sessions SET created_at=now()-interval '2 days' WHERE upload_id='{uid}'")
+    old = sql(f"SELECT max(stored_at) FROM upload_parts WHERE upload_id='{uid}'")
+    put(other, 0, b"0000", 200)
+    progress(other, [2], 8)
+    require(sql(f"SELECT max(stored_at) FROM upload_parts WHERE upload_id='{uid}'") == old, "重试意外续期")
+    sql(f"UPDATE upload_sessions SET created_at=now()-interval '8 days' WHERE upload_id='{uid}'")
+    request(other, 410, auth)
+    put(other, 2, b"zz", 410)
+    idle = base + "/uploads/" + str(uuid.uuid4())
+    create(idle)
+    sql("UPDATE upload_sessions SET created_at=now()-interval '25 hours' "
+        f"WHERE upload_id='{idle.rsplit('/',1)[1]}'")
+    request(idle, 410, auth)
+
+    large = base + "/uploads/" + str(uuid.uuid4())
+    size = 5 * 1024 * 1024
+    create(large, data=dict(layout, file_size_bytes=size, part_size_bytes=size))
+    put(large, 0, b"z"*size)
+    progress(large, [], size)
+    empty = base + "/uploads/" + str(uuid.uuid4())
+    create(empty, data=dict(layout, file_size_bytes=0))
+    progress(empty, [], 0)
+    put(empty, 0, b"x", 400)
+
+    private = base + "/uploads/" + str(uuid.uuid4())
+    create(private, owner=member)
+    folder_path = f"{base}/folders/{folder}"
+    for permission in ("read", "deny", "inherit"):
+        request(folder_path + "/acl/91", 200, auth, {"permission": permission}, method="PUT")
+        if permission == "read":
+            progress(private, [0,1,2], 0, member)
+            put(private, 0, b"abcd", 403, member)
+        if permission == "deny":
+            request(private, 404, member)
+    request(folder_path, 204, auth, method="DELETE")
+    request(root + "/children", 201, auth, {"name": "uploads"})
+    request(private, 404, member)
+    put(private, 0, b"abcd", 404, member)
+    objects()
+    # 新目录和新会话用来验证 SIGKILL。已落盘但未提交时杀掉 API，连接断开即回滚。
+    # PostgreSQL 后端可能还在触发器中，故障后等它退出，再检查数据库和重试。
+    fresh = request(root + "/children", 201, auth, {"name": "crash"})["id"]
+    crash = base + "/uploads/" + str(uuid.uuid4())
+    create(crash, data=dict(layout, folder_id=fresh))
+    put(crash, 0, b"keep")
+    before = set(storage.iterdir())
+    sql("CREATE TRIGGER pause AFTER INSERT ON upload_parts FOR EACH ROW EXECUTE FUNCTION pause_part()")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with sql.gate():
+            pending = pool.submit(put, crash, 1, b"lost")
+            pid = int(await_sql(sql, """SELECT pid FROM pg_stat_activity
+                WHERE application_name='mooncakedisk' AND wait_event='advisory'"""))
+            orphan, = set(storage.iterdir()) - before
+            require(orphan.read_bytes() == b"lost", "崩溃前未见完整的候选对象")
+            start = time.monotonic()
+            server.kill()
+            server.wait(timeout=3)
+        try:
+            pending.result()
+        except (ConnectionError, urllib.error.URLError):
+            pass
+        else:
+            raise AssertionError("故障注入后请求意外成功")
+    await_sql(sql, f"SELECT 1 WHERE NOT EXISTS(SELECT FROM pg_stat_activity WHERE pid={pid})")
+    sql("DROP TRIGGER pause ON upload_parts")
+    with sp.Popen([SERVER], cwd=tmp, env=env) as restarted:
+        try:
+            wait_ready(restarted)
+            progress(crash, [1,2], 4)
+            put(crash, 1, b"redo")
+            progress(crash, [2], 8)
+            refs = set(sql("SELECT object_id FROM upload_parts").splitlines())
+            require({p.name for p in storage.iterdir()} - refs == {orphan.name}, "孤儿对象被错误引用")
+            print(f"3.1 · PID {server.pid} 分片提交前终止，重启及重试耗时 {time.monotonic()-start:.3f}s")
+            request(base, 202, auth, method="DELETE")
+            request(crash, 404, auth)
+            put(crash, 2, b"zz", 404)
+        finally:
+            restarted.terminate()
+    # 用独立事务构造一万个片的统计样本。只记录执行计划，避免不同 PG 版本的优化器选择造成误报。
+    print(sql("""BEGIN;
+        INSERT INTO upload_parts(tenant_id,upload_id,part_number,size_bytes,sha256,object_id)
+        SELECT 99,'00000000-0000-4000-8000-000000000001',i,4,decode(repeat('ab',32),'hex'),gen_random_uuid()
+        FROM generate_series(0,9999) AS i;
+        ANALYZE upload_parts;
+        EXPLAIN SELECT max(stored_at) FROM upload_parts
+        WHERE tenant_id=99 AND upload_id='00000000-0000-4000-8000-000000000001';
+        ROLLBACK;"""))
+    print("通过 3.1 · 回滚清理、存储故障、期限、5 MiB、空文件、撤权、目录失效与租户解散")
+
+
+
+def wait_ready(server):
     for _ in range(100):
         require(server.poll() is None, "服务提前退出")
         try:
@@ -426,6 +635,10 @@ def check_api(server, key, other_key, sql):
             time.sleep(.05)
     else:
         raise RuntimeError("2.1e · 服务未就绪")
+
+
+def check_api(server, key, other_key, sql):
+    wait_ready(server)
     print("通过 2.1e · Drogon HTTP /health")
     if STAGE == "2.1e":
         return
@@ -445,6 +658,8 @@ def check_api(server, key, other_key, sql):
     print("通过 2.1g · GET /api/v1/me 多身份")
     if sql:
         check_tenants(sql, auth, key)
+        if STAGE == "3.1":
+            check_uploads(server, sql, auth, key)
         if STAGE in ("2.3", "2.4", "2.5"):
             check_members(sql, auth, key)
         if STAGE in ("2.4", "2.5"):
@@ -463,6 +678,10 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         port = sock.getsockname()[1]
     env.update(MCD_PORT=str(port), MCD_PUBLIC_KEY=str(public))
     url = f"http://127.0.0.1:{port}"
+    if STAGE == "3.1":
+        storage = tmp / "objects"
+        storage.mkdir()
+        env["MCD_UPLOAD_DIR"] = str(storage)
     with postgres(tmp, env) as database:
         server = sp.Popen([SERVER], cwd=tmp, env=env)
         try:

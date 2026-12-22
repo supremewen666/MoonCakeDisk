@@ -1,9 +1,11 @@
+#include "upload_http.hpp"
 #include "bearer_token.hpp"
 #include "jwt_token_verifier.hpp"
 #include "pg_store.hpp"
 
 #include <drogon/drogon.h>
 #include <trantor/utils/ConcurrentTaskQueue.h>
+#include <chrono>
 #include <cstdlib>
 #include <charconv>
 #include <fstream>
@@ -316,6 +318,53 @@ void register_membership(const std::shared_ptr<DatabaseWorkers>& workers) {
     }
 }
 
+void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
+    const std::string base = "/api/v1/tenants/{1}/uploads/{2}";
+    // 只有分片路由可以提交大正文。旧接口和创建会话仍执行原来的 8 KiB 上限。
+    app().registerSyncAdvice([](const HttpRequestPtr& req) -> HttpResponsePtr {
+        const auto& path = req->path();
+        const bool part = req->method() == Put && path.find("/uploads/") != std::string::npos
+                          && path.find("/parts/") != std::string::npos;
+        if (!part && req->body().size() > 8192) return failure(k413RequestEntityTooLarge, "too_large");
+        return nullptr;
+    });
+    auto dispatch = [workers](const HttpRequestPtr& req, Reply reply, const std::string& tenant,
+                              const std::string& id, std::optional<int> number) {
+        auto tid = parse_id(tenant);
+        if (!tid || !valid_upload_id(id)) return reply(failure(k400BadRequest, "invalid_id"));
+        UploadTarget target{*tid, req->attributes()->get<AuthIdentity>("identity").user_id, id};
+        // 队列按值持有请求，body 视图直到任务结束都有效。摘要和阻塞 I/O 都离开事件循环。
+        const auto start = std::chrono::steady_clock::now();
+        const auto operation = number ? "put_part" : req->method() == Get ? "get_upload" : "put_upload";
+        // 包装回复回调，同时覆盖队列已满和存储异常路径。日志不含令牌、文件名或正文。
+        auto observed = [reply = std::move(reply), start, operation](const HttpResponsePtr& response) {
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            const auto request_id = drogon::utils::getUuid();
+            response->addHeader("X-Request-Id", request_id);
+            LOG_INFO << "request_id=" << request_id << " operation=" << operation
+                     << " status=" << static_cast<int>(response->statusCode())
+                     << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+            reply(response);
+        };
+        submit_database(*workers, std::move(observed), [req, target, number] {
+            return handle_upload(req, target, number);
+        });
+    };
+    app().registerHandler(base, [dispatch](const HttpRequestPtr& req, Reply&& reply,
+                                           std::string tenant, std::string id) {
+        dispatch(req, std::move(reply), tenant, id, std::nullopt);
+    }, {Get, Put, AuthFilter::classTypeName()});
+    app().registerHandler(base + "/parts/{3}", [dispatch](const HttpRequestPtr& req, Reply&& reply,
+                                           std::string tenant, std::string id, std::string part) {
+        int number{};
+        const auto end = part.data() + part.size();
+        auto [pos, error] = std::from_chars(part.data(), end, number);
+        if (error != std::errc{} || pos != end || number < 0 || part.front() == '-')
+            return reply(failure(k400BadRequest, "invalid_part_number"));
+        dispatch(req, std::move(reply), tenant, id, number);
+    }, {Put, AuthFilter::classTypeName()});
+}
+
 void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
     app().registerFilter(std::make_shared<AuthFilter>(std::move(verifier)));
     app().registerHandler("/health", [](const HttpRequestPtr&, Reply&& reply) {
@@ -336,6 +385,7 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
     auto workers = std::make_shared<DatabaseWorkers>();
     register_membership(workers);
     register_folders(workers);
+    register_uploads(workers);
     app().registerHandler("/api/v1/tenants", [workers](const HttpRequestPtr& request, Reply&& reply) {
         if (request->contentType() != CT_APPLICATION_JSON) {
             return reply(failure(k415UnsupportedMediaType, "json_required"));
@@ -382,7 +432,7 @@ int main() {
             throw std::invalid_argument("port");
         }
         register_routes(std::move(verifier));
-        drogon::app().setThreadNum(2).setClientMaxBodySize(8192).setFileTypes({})
+        drogon::app().setThreadNum(2).setClientMaxBodySize(max_part_bytes).setFileTypes({})
                      .addListener("127.0.0.1", number).run();
     } catch (const std::exception&) {
         std::cerr << "MoonCakeDisk startup failed. Check MCD_PUBLIC_KEY, issuer, audience and port.\n";

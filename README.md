@@ -4,10 +4,11 @@ A high-performance, high-availability and high-concurrency netdisk for distribut
 
 MoonCakeDisk 面向 AI 沙箱的分布式云存储场景。多个沙箱同时访问同一个工作目录时，服务需要隔离不同租户的数据，并在并发创建、删除和请求重试时保持目录结构一致。
 
-**当前实现**覆盖 C++23、Drogon 和 PostgreSQL 构建的多租户元数据服务。高性能、高可用和高并发是设计目标，目前已验证单实例下的事务与双连接竞争。分片上传、跨节点续传、共享块缓存和带宽隔离仍在规划中。
+**当前实现**覆盖 C++23、Drogon 和 PostgreSQL 构建的多租户元数据服务。高性能、高可用和高并发是设计目标，目前已验证单实例下的事务与双连接竞争。已支持单实例分片上传与断点恢复。跨节点续传、共享块缓存和带宽隔离仍在规划中。
 
 ## 已实现的能力
 
+- **分片上传**　独立会话支持乱序补片，重传核对服务端摘要。[架构图与面试手册](docs/interview-level-03.md)
 - **身份与租户隔离**　通过 RS256 验证访问令牌，在数据库中检查企业成员身份与角色。
 - **目录权限**　沿祖先链计算 ACL，支持同名目录复用和空目录删除。
 - **并发一致性**　创建子目录与删除父目录锁定同一行。创建先提交时删除返回 409，删除先提交时创建返回 404。
@@ -20,7 +21,7 @@ MoonCakeDisk 面向 AI 沙箱的分布式云存储场景。多个沙箱同时访
 安装下方开发依赖及 Node.js、npm 后，在仓库根目录运行完整回归。脚本会启动临时 PostgreSQL 和本地 HTTP 服务，验证 SQL、认证、租户权限、并发写入与回滚。
 
 ```sh
-./check 2.5
+./check 3.1
 ```
 
 用 Node.js 和 npm 复验第 1 关，首次运行自动安装锁定版本的 PGlite。数据只在本次检查期间保留。
@@ -87,3 +88,17 @@ MCD_PUBLIC_KEY=/path/to/public.pem MCD_PORT=8080 ./build/dev/mooncakedisk
 ## 删除目录
 
 `DELETE /api/v1/tenants/{tenant_id}/folders/{folder_id}` 的操作者来自 JWT。当前 ACL 要求目标与祖先均可写，创建者没有特权。未认证 401，缺失、跨租户、隐藏或重复删除 404，只读或根目录 403，非空 409，成功 204 无正文。目录与 ACL 同事务删除，存储故障返回 503。仅支持空目录，后续引入文件时须扩展判空与统一锁协议。
+
+## 3.1 分片上传
+
+在已应用 007 的开发库执行 `psql -v ON_ERROR_STOP=1 -f sql/009_uploads.sql`。创建服务进程独占的可写目录，将其绝对路径设为环境变量 `MCD_UPLOAD_DIR`。本机测试存储按 UUID 保存对象，重启时使用相同目录和数据库。自动验收会自行创建临时目录。
+
+路径前缀为 `/api/v1/tenants/{tenant_id}/uploads/{upload_id}`，上传 UUID 由客户端生成并跨重试复用。所有调用需要 Bearer 身份。
+
+| 调用 | 输入及结果 |
+|---|---|
+| PUT 会话 | JSON 仅含 folder_id、filename、file_size_bytes、part_size_bytes。首次 201，重放 200，同 ID 异参 409 |
+| PUT 会话下的 `/parts/{part_number}` | application/octet-stream 原始字节，编号从 0 开始。首次 201，同内容 200，异内容 409 |
+| GET 会话 | 200 返回 data 中的 missing_parts、received_parts、received_bytes、total_parts 和状态。received 表示分片收齐 |
+
+标准片长为 1 字节至 5 MiB，最多 65536 片。空文件为零片。会话仅上传者可见，仍须满足现有目录 ACL。新片首次入库刷新 24 小时空闲期，创建满 168 小时到期，过期返回 410。删除目录使原会话失效。失效数据和崩溃遗留对象的后台回收安排在第 11 关。

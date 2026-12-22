@@ -26,3 +26,9 @@ std::unique_ptr<FolderWork> begin_folder(FolderTarget target);
 // 只有本企业管理员可设置显式权限。inherit 删除本层配置，恢复从祖先继承。
 enum class AclResult { Updated, Hidden, Forbidden };
 AclResult set_folder_acl(FolderTarget target, std::int64_t user, const std::string& permission);
+
+#include "upload.hpp"
+
+std::expected<UploadLayout, UploadError> writable_upload(const UploadTarget& target);
+PartResult register_part(const UploadTarget& target, int number, std::int64_t bytes,
+                         const std::string& digest, const std::string& object_id);
