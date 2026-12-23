@@ -1,3 +1,4 @@
+#include "verification.hpp"
 #include "pg_store.hpp"
 #include "folder_sql.hpp"
 
@@ -363,20 +364,103 @@ public:
         if (!layout) return std::unexpected(layout.error());
         if (create && *layout != *create) return std::unexpected(UploadError::Conflict);
 
-        // 片数、长度和缺口全部来自同一次查询，避免 READ COMMITTED 下三次查询读到不同进度。
-        auto parts = execute("SELECT part_number,size_bytes FROM upload_parts WHERE tenant_id=$1 AND upload_id=$2",
-                             {tenant_.c_str(), upload_.c_str()});
-        UploadProgress result{*layout,created,0,{}};
-        std::vector<bool> received(layout->count());
-        for (int i = 0; i < PQntuples(parts.get()); ++i) {
-            received.at(std::stoi(PQgetvalue(parts.get(),i,0))) = true;
-            result.received_bytes += std::stoll(PQgetvalue(parts.get(),i,1));
-        }
-        for (int i = 0; i < layout->count(); ++i) {
-            if (!received[i]) result.missing.push_back(i);
-        }
+        auto result = snapshot(*layout, created);
         commit();
         return result;
+    }
+
+    // 让校验状态和缺口来自同一快照，避免 GET 混合最后一片提交前后的状态。
+    UploadProgress snapshot(const UploadLayout& layout, bool created) {
+        auto rows = execute(R"SQL(
+            SELECT s.verification_status,s.verification_revision,s.verification_error,
+                   p.part_number,p.size_bytes
+            FROM upload_sessions s LEFT JOIN upload_parts p USING(tenant_id,upload_id)
+            WHERE s.tenant_id=$1 AND s.upload_id=$2
+        )SQL", {tenant_.c_str(), upload_.c_str()});
+        if (!PQntuples(rows.get())) throw StorageFailure("session disappeared");
+        UploadProgress result{layout,created,0,{},
+            {PQgetvalue(rows.get(),0,0),std::stoll(PQgetvalue(rows.get(),0,1)),PQgetvalue(rows.get(),0,2)}};
+        std::vector<bool> received(layout.count());
+        for (int i = 0; i < PQntuples(rows.get()); ++i) {
+            if (PQgetisnull(rows.get(),i,3)) continue;
+            received.at(std::stoi(PQgetvalue(rows.get(),i,3))) = true;
+            result.received_bytes += std::stoll(PQgetvalue(rows.get(),i,4));
+        }
+        for (int i = 0; i < layout.count(); ++i) {
+            if (!received[i]) result.missing.push_back(i);
+        }
+        return result;
+    }
+
+    VerificationResult request(const std::string& digest, std::optional<std::int64_t> revision) {
+        auto layout = existing(true);
+        if (!layout) return std::unexpected(layout.error());
+        auto progress = snapshot(*layout, false);
+        if (!progress.missing.empty() || progress.received_bytes != layout->bytes)
+            return std::unexpected(UploadError::Incomplete);
+
+        // 已登记分片不可替换。读到齐全后，只需对会话做条件更新，等待竞争者后由 PG 重判条件。
+        auto updated = execute(R"SQL(
+            UPDATE upload_sessions SET verification_status='pending',
+                verification_revision=verification_revision+1,expected_sha256=decode($3,'hex'),
+                verification_error=NULL,retry_count=0,next_retry_at=NULL
+            WHERE tenant_id=$1 AND upload_id=$2 AND verification_revision=$4 AND
+                (verification_status='not_requested' OR (verification_status='failed' AND
+                   ((verification_error='digest_mismatch' AND expected_sha256<>decode($3,'hex'))
+                    OR (verification_error='retry_exhausted' AND expected_sha256=decode($3,'hex')))))
+            RETURNING verification_revision
+        )SQL", {tenant_.c_str(),upload_.c_str(),digest.c_str(),std::to_string(revision.value_or(0)).c_str()});
+        if (PQntuples(updated.get())) {
+            VerificationStatus status{"pending",std::stoll(PQgetvalue(updated.get(),0,0)),{}};
+            commit();
+            return status;
+        }
+        auto replay = execute(R"SQL(
+            SELECT verification_status,verification_revision FROM upload_sessions
+            WHERE tenant_id=$1 AND upload_id=$2 AND expected_sha256=decode($3,'hex')
+              AND verification_status IN ('pending','verifying','verified')
+        )SQL", {tenant_.c_str(),upload_.c_str(),digest.c_str()});
+        if (!PQntuples(replay.get())) return std::unexpected(UploadError::Conflict);
+        auto current = std::stoll(PQgetvalue(replay.get(),0,1));
+        if (revision && *revision != current) return std::unexpected(UploadError::Conflict);
+        return VerificationStatus{PQgetvalue(replay.get(),0,0),current,{}};
+    }
+
+    void finish(const VerificationJob& job, Verdict verdict) {
+        auto access = existing(true);
+        const char* error = nullptr;
+        if (!access) error = access.error() == UploadError::Expired ? "expired" : "access_revoked";
+        else if (verdict == Verdict::Mismatch) error = "digest_mismatch";
+        else if (verdict == Verdict::Corrupt) error = "part_corrupt";
+        else if (verdict == Verdict::Retry) error = "transient";
+
+        // 成功和失败共用轮次围栏。若写清单失败，verified 也随事务回滚。
+        auto changed = execute(R"SQL(
+            UPDATE upload_sessions SET
+              verification_status=CASE WHEN $4::text IS NULL THEN 'verified'
+                 WHEN $4='transient' AND retry_count<2 THEN 'pending' ELSE 'failed' END,
+              verified_at=CASE WHEN $4 IS NULL THEN clock_timestamp() END,
+              verification_error=CASE WHEN $4='transient' THEN
+                 CASE WHEN retry_count>=2 THEN 'retry_exhausted' END ELSE $4 END,
+              next_retry_at=CASE WHEN $4='transient' AND retry_count<2 THEN
+                 clock_timestamp()+(retry_count+1)*interval '1 second' END,
+              retry_count=retry_count+CASE WHEN $4='transient' AND retry_count<2 THEN 1 ELSE 0 END
+            WHERE tenant_id=$1 AND upload_id=$2 AND verification_revision=$3
+              AND verification_status='verifying' RETURNING upload_id
+        )SQL", {tenant_.c_str(),upload_.c_str(),std::to_string(job.revision).c_str(),error});
+        if (!PQntuples(changed.get())) return;
+        if (!error) {
+            auto manifest = execute(R"SQL(
+                INSERT INTO upload_manifests(tenant_id,upload_id,verification_revision,file_size_bytes,sha256,parts)
+                SELECT s.tenant_id,s.upload_id,s.verification_revision,s.file_size_bytes,s.expected_sha256,
+                       COALESCE((SELECT jsonb_agg(jsonb_build_object('object_id',p.object_id,
+                          'size_bytes',p.size_bytes,'sha256',encode(p.sha256,'hex')) ORDER BY p.part_number)
+                          FROM upload_parts p WHERE p.tenant_id=s.tenant_id AND p.upload_id=s.upload_id),'[]'::jsonb)
+                FROM upload_sessions s WHERE s.tenant_id=$1 AND s.upload_id=$2 RETURNING manifest_id
+            )SQL", {tenant_.c_str(),upload_.c_str()});
+            if (PQntuples(manifest.get()) != 1) throw StorageFailure("manifest insert");
+        }
+        commit();
     }
 
     PartResult record(const std::string& number, const std::string& size,
@@ -438,4 +522,52 @@ std::expected<UploadLayout, UploadError> writable_upload(const UploadTarget& tar
 PartResult register_part(const UploadTarget& target, int number, std::int64_t bytes,
                          const std::string& digest, const std::string& object_id) {
     return PgUploadWork(target).record(std::to_string(number), std::to_string(bytes), digest, object_id);
+}
+
+namespace {
+class PgVerificationQueue final : public PgWork {
+public:
+    // 仅单实例、单消费者可执行全局恢复。已成功提交的 verified 绝不会被重新排队。
+    void recover() {
+        execute("UPDATE upload_sessions SET verification_status='pending' WHERE verification_status='verifying'");
+        commit();
+    }
+
+    std::optional<VerificationJob> claim() {
+        auto row = execute(R"SQL(
+            WITH ready AS (
+                SELECT tenant_id,upload_id FROM upload_sessions WHERE verification_status='pending'
+                  AND (next_retry_at IS NULL OR next_retry_at<=statement_timestamp())
+                ORDER BY next_retry_at NULLS LAST,created_at LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE upload_sessions s SET verification_status='verifying',next_retry_at=NULL
+            FROM ready r WHERE s.tenant_id=r.tenant_id AND s.upload_id=r.upload_id
+            RETURNING s.tenant_id,s.user_id,s.upload_id,s.folder_id,s.filename,s.file_size_bytes,
+                      s.part_size_bytes,s.verification_revision,encode(s.expected_sha256,'hex')
+        )SQL");
+        if (!PQntuples(row.get())) return {};
+        auto field = [&](int i) { return PQgetvalue(row.get(),0,i); };
+        VerificationJob job{{std::stoll(field(0)),std::stoll(field(1)),field(2)},
+            {std::stoll(field(3)),field(4),std::stoll(field(5)),std::stoll(field(6))},
+            std::stoll(field(7)),field(8),{}};
+        auto parts = execute("SELECT part_number,size_bytes,object_id,encode(sha256,'hex') FROM upload_parts "
+                             "WHERE tenant_id=$1 AND upload_id=$2 ORDER BY part_number", {field(0),field(2)});
+        for (int i=0; i<PQntuples(parts.get()); ++i) {
+            job.parts.push_back({std::stoi(PQgetvalue(parts.get(),i,0)),std::stoll(PQgetvalue(parts.get(),i,1)),
+                                 PQgetvalue(parts.get(),i,2),PQgetvalue(parts.get(),i,3)});
+        }
+        commit();
+        return job;
+    }
+};
+} // namespace
+
+VerificationResult complete_upload(const UploadTarget& target, const std::string& digest,
+                                   std::optional<std::int64_t> revision) {
+    return PgUploadWork(target).request(digest, revision);
+}
+void recover_verifications() { PgVerificationQueue{}.recover(); }
+std::optional<VerificationJob> claim_verification() { return PgVerificationQueue{}.claim(); }
+void finish_verification(const VerificationJob& job, Verdict verdict) {
+    PgUploadWork(job.target).finish(job, verdict);
 }

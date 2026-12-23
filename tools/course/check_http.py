@@ -45,7 +45,7 @@ def token(key, **changes):
 
 @contextlib.contextmanager
 def postgres(tmp, env):
-    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1"):
+    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2"):
         yield None
         return
     pg = shutil.which("pg_config")
@@ -82,8 +82,10 @@ def postgres(tmp, env):
         sql.gate = gate
         for script in ["001_create_tenant_members.sql", "005_create_tenants.sql", "006_tenant_lifecycle.sql", "007_folders.sql"]:
             sql((ROOT / "sql" / script).read_text())
-        if STAGE == "3.1":
+        if STAGE in ("3.1", "3.2a", "3.2"):
             sql((ROOT / "sql/009_uploads.sql").read_text())
+        if STAGE in ("3.1", "3.2"):
+            sql((ROOT / "sql/010_upload_verification.sql").read_text())
         yield sql
     finally:
         run(*ctl, "-m", "fast", "stop", env=env)
@@ -625,6 +627,160 @@ def check_uploads(server, sql, auth, key):
 
 
 
+def check_complete(server, sql, auth, key):
+    """通过真实 HTTP 请求驱动状态机，只借助临时数据库注入故障和观测提交点。"""
+    base = "/api/v1/tenants/1"
+    folder = request(base + "/folders/root/children", 201, auth, {"name": "complete"})["id"]
+    member = "Bearer " + token(key, sub="91")
+    request(base + "/members", 201, auth, {"user_id": 91, "role": "member"})
+    digest = lambda data: hashlib.sha256(data).hexdigest()
+
+    def create(content=b"abcd", owner=auth, size=4, missing=False):
+        path = base + "/uploads/" + str(uuid.uuid4())
+        layout = dict(folder_id=folder, filename="f", file_size_bytes=len(content), part_size_bytes=size)
+        request(path, 201, owner, layout, method="PUT")
+        for offset in reversed(range(0, len(content), size)):
+            if missing and offset == 0:
+                continue
+            request(f"{path}/parts/{offset//size}", 201, owner, content[offset:offset+size],
+                    "application/octet-stream", "PUT")
+        return path
+
+    def where(path):
+        return "tenant_id=1 AND upload_id='" + path.split("/")[-1] + "'"
+
+    def complete(path, sha=digest(b"abcd"), status=202, owner=auth, **extra):
+        return request(path + "/complete", status, owner, dict(file_sha256=sha, **extra))
+
+    def settled(path, error=None, revision=1):
+        state = "failed" if error else "verified"
+        await_sql(sql, f"""SELECT 1 FROM upload_sessions WHERE {where(path)}
+            AND verification_status='{state}' AND verification_revision={revision}""", timeout=7)
+        count = sql(f"SELECT count(*) FROM upload_manifests WHERE {where(path)}")
+        require(count == ("0" if error else "1"), f"{path} {state} 清单数异常 {count}")
+        if error:
+            require(sql(f"SELECT verification_error FROM upload_sessions WHERE {where(path)}") == error,
+                    f"{path} 预期失败码 {error}")
+
+    path = create(missing=True)
+    complete(path, status=409)
+    for value in [None, "a"*63, "Z"*64, 1]:
+        complete(path, value, 400)
+    for revision in [-1, None, 1.0, True]:
+        complete(path, status=400, expected_revision=revision)
+    complete(path, status=400, unknown=1)
+    complete(path, status=401, owner=None)
+    complete(path, status=404, owner=member)
+    complete(path.replace("tenants/1", "tenants/99"), status=404)
+    require(request(path, 200, auth)["data"]["verification_revision"] == 0, "缺片或非法输入进入队列")
+    for content, size in [(b"", 4), (b"ABCDEFGHIJKL", 4), (b"\x00\xff"*300001, 300000)]:
+        path = create(content, size=size)
+        before = set(storage.iterdir())
+        complete(path, digest(content).upper())
+        settled(path)
+        complete(path, digest(content), 200)
+        complete(path, status=409)
+        require(set(storage.iterdir()) == before, "生成了额外的物理副本")
+        manifest = json.loads(sql(f"SELECT parts FROM upload_manifests WHERE {where(path)}"))
+        actual = b"".join((storage / part["object_id"]).read_bytes() for part in manifest)
+        require(actual == content, "清单对象顺序错误")
+    print("通过 3.2 · 空文件、乱序、跨缓冲区二进制、短尾、非法输入、缺片和租户边界")
+
+    sql("""CREATE FUNCTION pause_verification() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(2304); RETURN NEW; END $$;
+           CREATE TRIGGER pause AFTER UPDATE ON upload_sessions FOR EACH ROW
+           WHEN (NEW.verification_revision<>OLD.verification_revision)
+           EXECUTE FUNCTION pause_verification()""")
+    for same in [True, False]:
+        path = create()
+        race(sql, lambda: complete(path),
+             lambda: complete(path, digest(b"abcd" if same else b"xxxx"), 202 if same else 409))
+        settled(path)
+    sql("DROP TRIGGER pause ON upload_sessions")
+    path = create()
+    complete(path, "a"*64)
+    settled(path, "digest_mismatch")
+    require(request(path, 200, auth)["data"]["verification_error"] == "digest_mismatch", "GET 缺少失败码")
+    complete(path, status=409)
+    complete(path, expected_revision=1)
+    settled(path, revision=2)
+    complete(path, status=409, expected_revision=1)
+    for damage in [None, b"ab", b"abcde", b"xyzw"]:
+        path = create()
+        obj = storage / sql(f"SELECT object_id FROM upload_parts WHERE {where(path)}")
+        if damage is None:
+            obj.unlink()
+        else:
+            obj.write_bytes(damage)
+        complete(path)
+        settled(path, "part_corrupt")
+        complete(path, status=409, expected_revision=1)
+    print("通过 3.2 · 并发重放与冲突、更正摘要、旧轮次、丢失、截断、过长及等长篡改")
+
+    # 在领取事务中暂停，改变权限后放行。最终提交必须重新读取权限。
+    path = create(owner=member)
+    sql("""CREATE TRIGGER pause AFTER UPDATE ON upload_sessions FOR EACH ROW
+           WHEN (NEW.verification_status='verifying') EXECUTE FUNCTION pause_verification()""")
+    waiting = "SELECT pid FROM pg_stat_activity WHERE application_name='mooncakedisk' AND wait_event='advisory'"
+    with sql.gate():
+        complete(path, owner=member)
+        await_sql(sql, waiting)
+        request(f"{base}/folders/{folder}/acl/91", 200, auth, {"permission": "read"}, method="PUT")
+    settled(path, "access_revoked")
+    sql("DROP TRIGGER pause ON upload_sessions")
+
+    # 过期会话不因 POST 延寿。硬期限按首次创建计，即使刚刚写过分片也必须拒绝。
+    path = create()
+    sql(f"UPDATE upload_sessions SET created_at=now()-interval '8 days' WHERE {where(path)}")
+    complete(path, status=410)
+
+    # 强制清单写事务回滚，确认自动重试有上限。解除故障后由客户端显式开启下一轮。
+    path = create()
+    sql("""CREATE FUNCTION fail_manifest() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE EXCEPTION 'injected'; END $$;
+           CREATE TRIGGER fail BEFORE INSERT ON upload_manifests FOR EACH ROW EXECUTE FUNCTION fail_manifest()""")
+    complete(path)
+    settled(path, "retry_exhausted")
+    require(sql(f"SELECT retry_count FROM upload_sessions WHERE {where(path)}") == "2", "重试次数异常")
+    sql("DROP TRIGGER fail ON upload_manifests")
+    complete(path, expected_revision=1)
+    settled(path, revision=2)
+
+    path = create()
+    sql("""CREATE TRIGGER pause AFTER INSERT ON upload_manifests FOR EACH ROW
+           EXECUTE FUNCTION pause_verification()""")
+    with sql.gate():
+        complete(path)
+        pid = int(await_sql(sql, waiting))
+        start = time.monotonic()
+        server.kill()
+        server.wait(timeout=3)
+    await_sql(sql, f"SELECT 1 WHERE NOT EXISTS(SELECT FROM pg_stat_activity WHERE pid={pid})")
+    sql("DROP TRIGGER pause ON upload_manifests")
+    require(sql(f"SELECT count(*) FROM upload_manifests WHERE {where(path)}") == "0", "崩溃后清单可见")
+    with sp.Popen([SERVER], cwd=tmp, env=env) as restarted:
+        try:
+            wait_ready(restarted)
+            settled(path)
+            complete(path, status=200)
+            elapsed = time.monotonic()-start
+            # 在领取后、写结果前使目录及租户分别失效，检查异步路径没有沿用旧授权。
+            sql("""CREATE TRIGGER pause AFTER UPDATE ON upload_sessions FOR EACH ROW
+                   WHEN (NEW.verification_status='verifying') EXECUTE FUNCTION pause_verification()""")
+            for target, code in [(f"{base}/folders/{folder}", 204), (base, 202)]:
+                path = create()
+                with sql.gate():
+                    complete(path)
+                    await_sql(sql, waiting)
+                    request(target, code, auth, method="DELETE")
+                settled(path, "access_revoked")
+                if code == 204:
+                    folder = request(base + "/folders/root/children", 201, auth, {"name": "complete"})["id"]
+            print(f"通过 3.2 · 撤权、过期、目录删除、租户解散、重试耗尽、PID {server.pid} 清单提交前终止，恢复耗时 {elapsed:.3f}s")
+        finally:
+            restarted.terminate()
+
+
 def wait_ready(server):
     for _ in range(100):
         require(server.poll() is None, "服务提前退出")
@@ -660,6 +816,8 @@ def check_api(server, key, other_key, sql):
         check_tenants(sql, auth, key)
         if STAGE == "3.1":
             check_uploads(server, sql, auth, key)
+        if STAGE == "3.2":
+            check_complete(server, sql, auth, key)
         if STAGE in ("2.3", "2.4", "2.5"):
             check_members(sql, auth, key)
         if STAGE in ("2.4", "2.5"):
@@ -669,6 +827,12 @@ def check_api(server, key, other_key, sql):
 with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
     tmp = Path(directory)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "MCD_"))}
+    # 3.2a 只需要数据库，复用相同的启动和清理流程，无需生成令牌或打开 HTTP 端口。
+    if STAGE == "3.2a":
+        from check_verification import check_migration
+        with postgres(tmp, env) as database:
+            check_migration(database, ROOT / "sql/010_upload_verification.sql", require)
+        sys.exit(0)
     key, other_key, public = tmp / "key", tmp / "other", tmp / "public"
     for path in [key, other_key]:
         run("openssl", "genrsa", "-out", path, "2048")
@@ -678,7 +842,7 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         port = sock.getsockname()[1]
     env.update(MCD_PORT=str(port), MCD_PUBLIC_KEY=str(public))
     url = f"http://127.0.0.1:{port}"
-    if STAGE == "3.1":
+    if STAGE in ("3.1", "3.2"):
         storage = tmp / "objects"
         storage.mkdir()
         env["MCD_UPLOAD_DIR"] = str(storage)

@@ -2,6 +2,9 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    3.2)
+        sh tools/course/check_32a "${2:-}"
+        exec ctest --preset dev -R '^http_3[.]2$' --no-tests=error -V ;;
     3.1)
         case "${2:-}" in
             hint|hint2) echo '提示 1：区分逻辑片和一次写入拥有的对象。' ;;

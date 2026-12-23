@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+case "${1:-}" in
+    hint|hint2) echo '提示 1：先按五种状态画出哪些列必须为空、哪些列必须有值。' ;;
+esac
+if [ "${1:-}" = hint2 ]; then
+    echo '提示 2：CHECK 接受 UNKNOWN。长度判断前显式要求非空，使用 octet_length 统计原始字节。'
+fi
+# 旧关在各自隔离库内运行，随后另建临时库，专门验证 009 到 010 的升级。
+./check 3.1
+exec python3 tools/course/check_http.py build/dev/mooncakedisk 3.2a

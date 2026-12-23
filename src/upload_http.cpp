@@ -1,6 +1,8 @@
 #include "upload_http.hpp"
+#include "verification.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 
 using namespace drogon;
 
@@ -27,6 +29,7 @@ HttpResponsePtr answer(HttpStatusCode status, const char* code, Json::Value data
 
 HttpResponsePtr rejected(UploadError error, bool part) {
     switch (error) {
+        case UploadError::Incomplete: return answer(k409Conflict, "UPLOAD_INCOMPLETE");
         case UploadError::Hidden: return answer(k404NotFound, "UPLOAD_NOT_FOUND");
         case UploadError::ReadOnly: return answer(k403Forbidden, "READ_ONLY");
         case UploadError::Expired: return answer(k410Gone, "UPLOAD_EXPIRED");
@@ -38,7 +41,7 @@ HttpResponsePtr rejected(UploadError error, bool part) {
     return answer(k500InternalServerError, "INTERNAL_ERROR");
 }
 
-std::optional<UploadLayout> parse_layout(std::string_view body) {
+Json::Value parse_object(std::string_view body) {
     Json::CharReaderBuilder builder;
     Json::CharReaderBuilder::strictMode(&builder.settings_);
     builder["stackLimit"] = 16;
@@ -46,7 +49,23 @@ std::optional<UploadLayout> parse_layout(std::string_view body) {
     Json::Value json;
     try {
         if (body.empty() || !reader->parse(body.data(), body.data()+body.size(), &json, nullptr)
-            || !json.isObject() || json.size() != 4 || !json["filename"].isString()) return {};
+            || !json.isObject()) return {};
+        return json;
+    } catch (const Json::Exception&) {
+        return {};
+    }
+}
+
+void add_status(Json::Value& data, const VerificationStatus& status) {
+    data["verification_status"] = status.state;
+    data["verification_revision"] = Json::Int64(status.revision);
+    if (!status.error.empty()) data["verification_error"] = status.error;
+}
+
+std::optional<UploadLayout> parse_layout(std::string_view body) {
+    try {
+        const auto json = parse_object(body);
+        if (json.size() != 4 || !json["filename"].isString()) return {};
         for (auto field : {"folder_id","file_size_bytes","part_size_bytes"}) {
             if (!json.isMember(field) || !json[field].isInt64() || json[field].type() == Json::realValue)
                 return {};
@@ -83,6 +102,33 @@ HttpResponsePtr handle_upload(const HttpRequestPtr& request, const UploadTarget&
         return answer(result->created ? k201Created : k200OK, "OK", std::move(data));
     }
 
+    if (request->method() == Post) {
+        if (request->contentType() != CT_APPLICATION_JSON)
+            return answer(k415UnsupportedMediaType, "JSON_REQUIRED");
+        const auto json = parse_object(request->body());
+        const bool versioned = json.isMember("expected_revision");
+        if (json.size() != (versioned ? 2u : 1u) || !json["file_sha256"].isString())
+            return answer(k400BadRequest, "INVALID_VERIFICATION");
+        auto digest = json["file_sha256"].asString();
+        if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+            return answer(k400BadRequest, "INVALID_DIGEST");
+        std::ranges::transform(digest, digest.begin(), [](unsigned char c) { return std::tolower(c); });
+        std::optional<std::int64_t> revision;
+        if (versioned) {
+            const auto& value = json["expected_revision"];
+            if (!value.isInt64() || value.type() == Json::realValue || value.asInt64() < 0)
+                return answer(k400BadRequest, "INVALID_REVISION");
+            revision = value.asInt64();
+        }
+        // 未启用校验线程时不能承诺异步受理，空文件同样适用。
+        const char* root = std::getenv("MCD_UPLOAD_DIR");
+        if (!root || !*root) return answer(k503ServiceUnavailable, "STORAGE_UNAVAILABLE");
+        auto status = complete_upload(target, digest, revision);
+        if (!status) return rejected(status.error(), false);
+        add_status(data, *status);
+        return answer(status->state == "verified" ? k200OK : k202Accepted, "OK", std::move(data));
+    }
+
     std::optional<UploadLayout> create;
     if (request->method() == Put) {
         if (request->contentType() != CT_APPLICATION_JSON)
@@ -92,6 +138,7 @@ HttpResponsePtr handle_upload(const HttpRequestPtr& request, const UploadTarget&
     }
     auto result = upload_session(target, create);
     if (!result) return rejected(result.error(), false);
+    add_status(data, result->verification);
     const auto& layout = result->layout;
     data["folder_id"] = Json::Int64(layout.folder);
     data["filename"] = layout.filename;
