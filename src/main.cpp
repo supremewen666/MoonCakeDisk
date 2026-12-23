@@ -1,4 +1,6 @@
 #include "upload_http.hpp"
+#include "verification.hpp"
+#include <thread>
 #include "bearer_token.hpp"
 #include "jwt_token_verifier.hpp"
 #include "pg_store.hpp"
@@ -335,7 +337,8 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
         UploadTarget target{*tid, req->attributes()->get<AuthIdentity>("identity").user_id, id};
         // 队列按值持有请求，body 视图直到任务结束都有效。摘要和阻塞 I/O 都离开事件循环。
         const auto start = std::chrono::steady_clock::now();
-        const auto operation = number ? "put_part" : req->method() == Get ? "get_upload" : "put_upload";
+        const auto operation = number ? "put_part" : req->method() == Get ? "get_upload" :
+                               req->method() == Post ? "complete_upload" : "put_upload";
         // 包装回复回调，同时覆盖队列已满和存储异常路径。日志不含令牌、文件名或正文。
         auto observed = [reply = std::move(reply), start, operation](const HttpResponsePtr& response) {
             const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -354,6 +357,10 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
                                            std::string tenant, std::string id) {
         dispatch(req, std::move(reply), tenant, id, std::nullopt);
     }, {Get, Put, AuthFilter::classTypeName()});
+    app().registerHandler(base + "/complete", [dispatch](const HttpRequestPtr& req, Reply&& reply,
+                                             std::string tenant, std::string id) {
+        dispatch(req, std::move(reply), tenant, id, std::nullopt);
+    }, {Post, AuthFilter::classTypeName()});
     app().registerHandler(base + "/parts/{3}", [dispatch](const HttpRequestPtr& req, Reply&& reply,
                                            std::string tenant, std::string id, std::string part) {
         int number{};
@@ -432,6 +439,8 @@ int main() {
             throw std::invalid_argument("port");
         }
         register_routes(std::move(verifier));
+        std::jthread verifier_worker;
+        if (!setting("MCD_UPLOAD_DIR", "").empty()) verifier_worker = std::jthread(verify_uploads);
         drogon::app().setThreadNum(2).setClientMaxBodySize(max_part_bytes).setFileTypes({})
                      .addListener("127.0.0.1", number).run();
     } catch (const std::exception&) {

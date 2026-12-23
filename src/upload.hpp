@@ -27,11 +27,18 @@ struct UploadLayout {
     bool operator==(const UploadLayout&) const = default;
 };
 
+struct VerificationStatus {
+    std::string state;
+    std::int64_t revision;
+    std::string error;
+};
+
 struct UploadProgress {
     UploadLayout layout;
     bool created;
     std::int64_t received_bytes = 0;
     std::vector<int> missing;
+    VerificationStatus verification;
 };
 
 struct StoredPart {
@@ -39,7 +46,7 @@ struct StoredPart {
     bool created;
 };
 
-enum class UploadError { Hidden, ReadOnly, Expired, Conflict, BadNumber, BadSize };
+enum class UploadError { Hidden, ReadOnly, Expired, Conflict, BadNumber, BadSize, Incomplete };
 using ProgressResult = std::expected<UploadProgress, UploadError>;
 using PartResult = std::expected<StoredPart, UploadError>;
 
