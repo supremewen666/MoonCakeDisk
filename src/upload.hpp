@@ -47,7 +47,7 @@ struct StoredPart {
     bool created;
 };
 
-enum class UploadError { Hidden, ReadOnly, Expired, Conflict, BadNumber, BadSize, Incomplete };
+enum class UploadError { Hidden, ReadOnly, Expired, Conflict, BadNumber, BadSize, Incomplete, Busy, Full, Lost, DiskFull };
 using ProgressResult = std::expected<UploadProgress, UploadError>;
 using PartResult = std::expected<StoredPart, UploadError>;
 

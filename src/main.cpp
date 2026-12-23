@@ -1,3 +1,4 @@
+#include "idempotency.hpp"
 #include "upload_http.hpp"
 #include "verification.hpp"
 #include <thread>
@@ -284,7 +285,14 @@ void register_membership(const std::shared_ptr<DatabaseWorkers>& workers) {
             }
             AddMemberCommand command{req->attributes()->get<AuthIdentity>("identity").user_id,
                                      *id, body["user_id"].asInt64(), body["role"].asString()};
-            submit_database(*workers, std::move(reply), [command] { return member_response(command); });
+            auto key = req->getHeader("idempotency-key");
+            if (req->headers().contains("idempotency-key") && !valid_upload_id(key))
+                return reply(failure(k400BadRequest,"invalid_idempotency_key"));
+            submit_database(*workers, std::move(reply), [command,key] {
+                if (key.empty()) return member_response(command);
+                auto saved = add_member_once(command,key);
+                return response(static_cast<HttpStatusCode>(saved.status),saved.body);
+            });
         }, {Post, AuthFilter::classTypeName()});
 
     app().registerHandler("/api/v1/tenants/{1}",
@@ -305,13 +313,17 @@ void register_membership(const std::shared_ptr<DatabaseWorkers>& workers) {
     // 待处理任务保存在 PostgreSQL。定时器只投递一批，后台慢时跳过本轮，防止堆积。
     if (std::getenv("PGHOST") && std::getenv("PGDATABASE")) {
         app().registerBeginningAdvice([workers] {
-            app().getLoop()->runEvery(1.0, [workers] {
+            app().getLoop()->runEvery(1.0, [workers, tick=0u]() mutable {
                 if (!workers->cleanup.try_acquire()) return;
-                workers->queue.runTaskInQueue([done = &workers->cleanup] {
+                workers->queue.runTaskInQueue([done = &workers->cleanup, audit=tick++ % 60 == 0] {
                     try {
                         clean_tenant_batch();
                     } catch (const std::exception&) {
                         LOG_ERROR << "tenant cleanup failed, retry on next tick";
+                    }
+                    if (std::getenv("MCD_UPLOAD_DIR")) {
+                        try { maintain_quota(audit); }
+                        catch (const std::exception&) { LOG_ERROR << "quota maintenance failed"; }
                     }
                     done->release();
                 });

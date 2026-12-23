@@ -30,6 +30,10 @@ HttpResponsePtr answer(HttpStatusCode status, const char* code, Json::Value data
 
 HttpResponsePtr rejected(UploadError error, bool part) {
     switch (error) {
+        case UploadError::Busy: return answer(k409Conflict, "PART_IN_PROGRESS");
+        case UploadError::Full: return answer(k409Conflict, "QUOTA_EXCEEDED");
+        case UploadError::Lost: return answer(k409Conflict, "RESERVATION_EXPIRED");
+        case UploadError::DiskFull: return answer(static_cast<HttpStatusCode>(507), "DISK_FULL");
         case UploadError::Incomplete: return answer(k409Conflict, "UPLOAD_INCOMPLETE");
         case UploadError::Hidden: return answer(k404NotFound, "UPLOAD_NOT_FOUND");
         case UploadError::ReadOnly: return answer(k403Forbidden, "READ_ONLY");
@@ -172,7 +176,26 @@ HttpResponsePtr handle_publish(const HttpRequestPtr& request, const UploadTarget
         base = value.asString();
         std::ranges::transform(*base, base->begin(), [](unsigned char c) { return std::tolower(c); });
     }
-    auto result = publish_upload(target, base);
+    const auto& key = request->getHeader("idempotency-key");
+    if (request->headers().contains("idempotency-key") && !valid_upload_id(key))
+        return answer(k400BadRequest, "INVALID_IDEMPOTENCY_KEY");
+    auto normalized = target;
+    std::ranges::transform(normalized.id, normalized.id.begin(), [](unsigned char c) { return std::tolower(c); });
+    auto saved = publish_upload(normalized, base, key);
+    auto response = HttpResponse::newHttpJsonResponse(saved.body);
+    response->setStatusCode(static_cast<HttpStatusCode>(saved.status));
+    response->addHeader("Cache-Control", "no-store");
+    return response;
+}
+
+Snapshot publish_response(const PublishResult& result) {
+    auto answer = [](HttpStatusCode status, const char* code, Json::Value data = {}) {
+        Json::Value body;
+        body["code"] = code;
+        body["message"] = status < 400 ? "success" : code;
+        body["data"] = std::move(data);
+        return Snapshot{static_cast<int>(status),std::move(body),std::string_view(code)=="STALE_VERSION"};
+    };
     Json::Value data;
     if (result) {
         data["file_id"] = Json::Int64(result->file_id);
