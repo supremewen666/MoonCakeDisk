@@ -46,7 +46,7 @@ target_link_libraries(mooncakedisk PRIVATE mooncake_auth Drogon::Drogon PostgreS
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-    foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5 3.1 3.2a 3.2 3.3)
+    foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5 3.1 3.2a 3.2 3.3 3.4a 3.4)
         add_test(NAME http_${stage}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/course/check_http.py"
                     $<TARGET_FILE:mooncakedisk> ${stage})

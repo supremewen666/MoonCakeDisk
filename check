@@ -2,6 +2,22 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    3.4)
+        case "${2:-}" in
+            hint) echo '提示 1：把同键重复和不同键重复分开。检查发布前后的总占用。'; exit 0 ;;
+            hint2) echo '提示 2：响应、版本和配额同事务，回放先鉴权。旧 UUID 不得释放新预留。'; exit 0 ;;
+            "") ./check 3.4a ;;
+            *) echo '用法 ./check 3.4 [hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec ctest --preset dev -R '^http_3[.]4$' --no-tests=error -V ;;
+    3.4a)
+        case "${2:-}" in
+            hint|hint2) exec python3 tools/course/check_quota.py "$2" ;;
+            fast) ;;
+            "") ./check 3.3 ;;
+            *) echo '用法 ./check 3.4a [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 3.4a ;;
     3.3)
         case "${2:-}" in
             hint|hint2) echo '提示 1：预读路径可能失效，锁住文件后再核对目录。' ;;
