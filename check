@@ -2,6 +2,13 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    3.3)
+        case "${2:-}" in
+            hint|hint2) echo '提示 1：预读路径可能失效，锁住文件后再核对目录。' ;;
+        esac
+        if [ "${2:-}" = hint2 ]; then echo '提示 2：目录变动先回滚，重复发布先检查会话结果，再比较当前版本。'; fi
+        ./check 3.2
+        exec ctest --preset dev -R '^http_3[.]3$' --no-tests=error -V ;;
     3.2)
         sh tools/course/check_32a "${2:-}"
         exec ctest --preset dev -R '^http_3[.]2$' --no-tests=error -V ;;

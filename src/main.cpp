@@ -331,13 +331,13 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
         return nullptr;
     });
     auto dispatch = [workers](const HttpRequestPtr& req, Reply reply, const std::string& tenant,
-                              const std::string& id, std::optional<int> number) {
+                              const std::string& id, std::optional<int> number, bool publish = false) {
         auto tid = parse_id(tenant);
         if (!tid || !valid_upload_id(id)) return reply(failure(k400BadRequest, "invalid_id"));
         UploadTarget target{*tid, req->attributes()->get<AuthIdentity>("identity").user_id, id};
         // 队列按值持有请求，body 视图直到任务结束都有效。摘要和阻塞 I/O 都离开事件循环。
         const auto start = std::chrono::steady_clock::now();
-        const auto operation = number ? "put_part" : req->method() == Get ? "get_upload" :
+        const auto operation = publish ? "publish_upload" : number ? "put_part" : req->method() == Get ? "get_upload" :
                                req->method() == Post ? "complete_upload" : "put_upload";
         // 包装回复回调，同时覆盖队列已满和存储异常路径。日志不含令牌、文件名或正文。
         auto observed = [reply = std::move(reply), start, operation](const HttpResponsePtr& response) {
@@ -349,7 +349,8 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
                      << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
             reply(response);
         };
-        submit_database(*workers, std::move(observed), [req, target, number] {
+        submit_database(*workers, std::move(observed), [req, target, number, publish] {
+            if (publish) return handle_publish(req, target);
             return handle_upload(req, target, number);
         });
     };
@@ -357,6 +358,10 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
                                            std::string tenant, std::string id) {
         dispatch(req, std::move(reply), tenant, id, std::nullopt);
     }, {Get, Put, AuthFilter::classTypeName()});
+    app().registerHandler(base + "/publish", [dispatch](const HttpRequestPtr& req, Reply&& reply,
+                                            std::string tenant, std::string id) {
+        dispatch(req, std::move(reply), tenant, id, std::nullopt, true);
+    }, {Post, AuthFilter::classTypeName()});
     app().registerHandler(base + "/complete", [dispatch](const HttpRequestPtr& req, Reply&& reply,
                                              std::string tenant, std::string id) {
         dispatch(req, std::move(reply), tenant, id, std::nullopt);

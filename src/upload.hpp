@@ -39,6 +39,7 @@ struct UploadProgress {
     std::int64_t received_bytes = 0;
     std::vector<int> missing;
     VerificationStatus verification;
+    std::string publish_status;
 };
 
 struct StoredPart {
