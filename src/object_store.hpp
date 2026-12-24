@@ -11,11 +11,14 @@ struct ObjectReply {
     std::int64_t length{-1};
     std::string checksum;
     std::string content_range;
+    // 仅上游暂时故障允许下载重试。队列拒绝、主动取消与 4xx 不消耗新的回源预算。
+    bool retryable{};
 };
 using ObjectDone = std::function<void(ObjectReply)>;
 bool remote_storage();
 void start_storage();
-void fetch_object(std::int64_t tenant, std::string id, ObjectDone done, std::string range = {});
+void fetch_object(std::int64_t tenant, std::string id, ObjectDone done, std::string range = {},
+                  std::function<bool()> cancelled = {});
 void put_object(std::int64_t tenant, std::string id, std::string bytes,
                 std::function<void(bool)> done);
 std::string digest_hex(std::string_view bytes);
