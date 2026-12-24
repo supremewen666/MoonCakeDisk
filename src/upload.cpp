@@ -26,6 +26,12 @@ std::string digest_hex(std::string_view bytes) {
     return result;
 }
 
+struct DiskFull {};
+[[noreturn]] void fail_io(const char* operation) {
+    if (errno==ENOSPC || errno==EDQUOT) throw DiskFull{};
+    throw StorageFailure(operation);
+}
+
 // 本地测试存储。每次尝试独占一个对象，避免两个请求在 SQL 仲裁之前互相覆盖。
 // 路径仅由受控目录和服务端 UUID 构成。构造成功后才取得删除权，碰撞时绝不删旧对象。
 class PendingObject {
@@ -39,7 +45,7 @@ public:
         if (!root || !*root) throw StorageFailure("upload directory");
         path_ = std::filesystem::path(root) / id;
         fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (fd_ < 0) throw StorageFailure("object create");
+        if (fd_ < 0) fail_io("object create");
     }
     PendingObject(const PendingObject&) = delete;
     PendingObject& operator=(const PendingObject&) = delete;
@@ -48,13 +54,13 @@ public:
         while (!remaining.empty()) {
             auto n = ::write(fd_, remaining.data(), remaining.size());
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) throw StorageFailure("object write");
+            if (n <= 0) fail_io("object write");
             remaining.remove_prefix(static_cast<std::size_t>(n));
         }
-        if (::fsync(fd_) != 0) throw StorageFailure("object sync");
+        if (::fsync(fd_) != 0) fail_io("object sync");
         const int result = ::close(fd_);
         fd_ = -1;
-        if (result != 0) throw StorageFailure("object close");
+        if (result != 0) fail_io("object close");
     }
 
     void retain() { owned_ = false; }
@@ -77,15 +83,35 @@ PartResult upload_part(const UploadTarget& target, int number, std::string_view 
     if (body.size() != static_cast<std::size_t>(expected)) return std::unexpected(UploadError::BadSize);
 
     const auto digest = digest_hex(body);
-    PendingObject object;
-    object.store(body);
+    auto token = reserve_part(target,number,expected,digest);
+    if (!token) return std::unexpected(token.error());
+    if (token->empty()) return StoredPart{digest,false};
+
+    // 只有拿到新预留的线程能写磁盘。补偿失败留下过期任务，避免覆盖原异常。
+    auto release = [&] {
+        try { cancel_reservation(target,*token); }
+        catch (...) { LOG_WARN << "quota compensation pending"; }
+    };
     try {
-        auto result = register_part(target, number, expected, digest, object.id);
-        if (result && result->created) object.retain();
-        return result;
+        PendingObject object;
+        object.store(body);
+        try {
+            auto result = register_part(target, number, expected, digest, object.id, *token);
+            if (result) object.retain();
+            else release();
+            return result;
+        } catch (const CommitUnknown&) {
+            // 可能已经同时提交分片和配额转换，严禁无条件删除对象或再次扣减。
+            object.retain();
+            throw;
+        }
     } catch (const CommitUnknown&) {
-        // 服务器可能已提交。保留文件并让客户端重试同一逻辑片，避免删除已生效的引用。
-        object.retain();
+        throw;
+    } catch (const DiskFull&) {
+        release();
+        return std::unexpected(UploadError::DiskFull);
+    } catch (...) {
+        release();
         throw;
     }
 }

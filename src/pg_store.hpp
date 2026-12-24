@@ -30,5 +30,10 @@ AclResult set_folder_acl(FolderTarget target, std::int64_t user, const std::stri
 #include "upload.hpp"
 
 std::expected<UploadLayout, UploadError> writable_upload(const UploadTarget& target);
+using Reservation = std::expected<std::string,UploadError>;
+Reservation reserve_part(const UploadTarget&, int number, std::int64_t bytes, const std::string& digest);
+void cancel_reservation(const UploadTarget&, const std::string& token);
 PartResult register_part(const UploadTarget& target, int number, std::int64_t bytes,
-                         const std::string& digest, const std::string& object_id);
+                         const std::string& digest, const std::string& object_id, const std::string& token);
+
+void maintain_quota(bool audit);
