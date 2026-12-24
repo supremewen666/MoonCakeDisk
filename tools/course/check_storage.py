@@ -105,7 +105,7 @@ def minio(tmp, env):
                 process.kill()
 
 
-def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False, resume=False, race=None):
+def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False, resume=False, race=None, leases=False):
     root = "/api/v1/tenants/1"
     folder = request(root+"/folders/root/children",201,auth,{"name":"remote"})["id"]
     port = int(env["MCD_PORT"])
@@ -293,5 +293,9 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
                 check_offsets(port,root+f"/files/{item['file_id']}/content",sample,auth,origin,require)
             if resume:
                 reconnect()
+            if leases:
+                from check_leases import check_leases
+                check_leases(port,content,auth,origin,sql,require,await_sql,race,current,v7,
+                             original["data"]["version_id"],v8,second.pid,tmp)
         finally:
             second.terminate()

@@ -2,6 +2,15 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    4.4)
+        case "${2:-}" in
+            hint) echo '提示 1：区分旧版准入期限与单个流的租约期限，检查 sql/014_read_leases.sql。'; exit 0 ;;
+            hint2) echo '提示 2：锁同一生命周期行后重新查租约。src/download.hpp 续租确认前不能移动本地截止时间。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.4 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.4 ;;
     4.3)
         case "${2:-}" in
             hint) echo '提示 1：当前文件决定权限，历史版本决定字节。检查 sql/download_version.sql 是否混淆了两者。'; exit 0 ;;
