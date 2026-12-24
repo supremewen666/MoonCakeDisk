@@ -45,7 +45,7 @@ def token(key, **changes):
 
 @contextlib.contextmanager
 def postgres(tmp, env):
-    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2"):
+    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2", "3.3"):
         yield None
         return
     pg = shutil.which("pg_config")
@@ -82,10 +82,11 @@ def postgres(tmp, env):
         sql.gate = gate
         for script in ["001_create_tenant_members.sql", "005_create_tenants.sql", "006_tenant_lifecycle.sql", "007_folders.sql"]:
             sql((ROOT / "sql" / script).read_text())
-        if STAGE in ("3.1", "3.2a", "3.2"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2a", "3.2", "3.3"):
             sql((ROOT / "sql/009_uploads.sql").read_text())
-        if STAGE in ("3.1", "3.2"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2", "3.3"):
             sql((ROOT / "sql/010_upload_verification.sql").read_text())
+            sql((ROOT / "sql/011_publish.sql").read_text())
         yield sql
     finally:
         run(*ctl, "-m", "fast", "stop", env=env)
@@ -818,6 +819,10 @@ def check_api(server, key, other_key, sql):
             check_uploads(server, sql, auth, key)
         if STAGE == "3.2":
             check_complete(server, sql, auth, key)
+        if STAGE == "3.3":
+            from check_publish import check_publish
+            check_publish(server, sql, auth, "Bearer " + token(key, sub="91"), request,
+                          require, await_sql, race, wait_ready, SERVER, tmp, env)
         if STAGE in ("2.3", "2.4", "2.5"):
             check_members(sql, auth, key)
         if STAGE in ("2.4", "2.5"):
@@ -842,7 +847,7 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         port = sock.getsockname()[1]
     env.update(MCD_PORT=str(port), MCD_PUBLIC_KEY=str(public))
     url = f"http://127.0.0.1:{port}"
-    if STAGE in ("3.1", "3.2"):
+    if STAGE in ("3.1", "3.2", "3.3"):
         storage = tmp / "objects"
         storage.mkdir()
         env["MCD_UPLOAD_DIR"] = str(storage)

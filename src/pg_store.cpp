@@ -1,3 +1,5 @@
+#include <limits>
+#include "publish.hpp"
 #include "verification.hpp"
 #include "pg_store.hpp"
 #include "folder_sql.hpp"
@@ -209,11 +211,20 @@ public:
         return locate_at(target_.id, for_update);
     }
 
-    std::optional<Folder> locate_at(std::optional<std::int64_t> id, bool for_update) {
-        if (!lock_tenant(target_.tenant)) return std::nullopt;
+    bool lock_actor() {
+        if (!lock_tenant(target_.tenant)) return false;
         const auto role = find_role(target_.tenant, target_.actor);
-        if (role != "admin" && role != "member") return std::nullopt;
+        if (role != "admin" && role != "member") return false;
         admin_ = role == "admin";
+        return true;
+    }
+
+    std::optional<Folder> locate_at(std::optional<std::int64_t> id, bool for_update) {
+        if (!lock_actor()) return std::nullopt;
+        return lock_folder(id, for_update);
+    }
+
+    std::optional<Folder> lock_folder(std::optional<std::int64_t> id, bool for_update) {
 
         // root 是路由别名。普通读取无需独占锁；创建和删除都先锁住 URL 对应的行。
         Result row(nullptr, PQclear);
@@ -246,7 +257,8 @@ public:
     bool has_children(std::int64_t id) override {
         // READ COMMITTED 下重新取得快照，才能看见持锁者刚提交的子目录。
         // 使用现有 (tenant_id,parent_id,name) 索引前缀，只需找到一行。
-        auto row = execute("SELECT 1 FROM folders WHERE tenant_id=$1 AND parent_id=$2 LIMIT 1",
+        auto row = execute("SELECT 1 FROM folders WHERE tenant_id=$1 AND parent_id=$2 "
+                           "UNION ALL SELECT 1 FROM files WHERE tenant_id=$1 AND folder_id=$2 LIMIT 1",
                            {tenant_.c_str(), std::to_string(id).c_str()});
         return PQntuples(row.get()) != 0;
     }
@@ -346,6 +358,112 @@ public:
         return *layout;
     }
 
+    // 预读只是决定先锁哪个目录。若文件在等待期间移动，必须退出当前事务，
+    // 释放旧目录锁后从头定位。禁止持有文件锁去追锁新目录。
+    struct Moved {};
+
+    PublishResult publish(const std::optional<std::string>& base) {
+        using enum PublishError;
+        auto reject = [](PublishError reason) { return std::unexpected(PublishFailure{reason}); };
+        if (!lock_actor()) return reject(Hidden);
+        const char* requested = base ? base->c_str() : nullptr;
+        // 先串行化同一上传的所有发布，避免两个不同目标同时消费同一清单。
+        auto session = execute(R"SQL(
+            SELECT folder_id,filename,verification_status,published_version_id,
+                   base_version_id IS NOT DISTINCT FROM $4::uuid,verification_revision
+            FROM upload_sessions WHERE tenant_id=$1 AND upload_id=$2 AND user_id=$3 FOR UPDATE
+        )SQL", {tenant_.c_str(),upload_.c_str(),actor_.c_str(),requested});
+        if (!PQntuples(session.get())) return reject(Hidden);
+        auto field = [&](int i) { return PQgetvalue(session.get(),0,i); };
+        const bool replay = !PQgetisnull(session.get(),0,3);
+        const char* anchor = replay ? field(3) : requested;
+        std::int64_t folder = std::stoll(field(0));
+        std::string file;
+        std::int64_t number = 1;
+        if (anchor) {
+            // 已发布时从原结果定位，绝不向调用者泄露其任意传入的其他版本信息。
+            auto hint = execute(R"SQL(
+                SELECT f.file_id,f.folder_id,v.version_number FROM file_versions v
+                JOIN files f USING(tenant_id,file_id) WHERE v.tenant_id=$1 AND v.version_id=$2
+            )SQL", {tenant_.c_str(),anchor});
+            if (!PQntuples(hint.get())) return reject(Hidden);
+            file = PQgetvalue(hint.get(),0,0);
+            folder = std::stoll(PQgetvalue(hint.get(),0,1));
+            number = std::stoll(PQgetvalue(hint.get(),0,2));
+        }
+        if (!lock_folder(folder,false)) {
+            if (anchor) throw Moved{};
+            return reject(Hidden);
+        }
+        std::string current;
+        if (anchor) {
+            auto locked = execute("SELECT folder_id,current_version_id FROM files "
+                                  "WHERE tenant_id=$1 AND file_id=$2 FOR UPDATE",
+                                  {tenant_.c_str(),file.c_str()});
+            if (!PQntuples(locked.get())) return reject(Hidden);
+            if (folder != std::stoll(PQgetvalue(locked.get(),0,0))) throw Moved{};
+            current = PQgetvalue(locked.get(),0,1);
+        }
+        if (auto denied = check_access(folder,true))
+            return reject(*denied == FolderError::ReadOnly ? ReadOnly : Hidden);
+
+        // 成功重放先于 TTL 和当前版本检查，但始终要求当前权限。
+        if (replay) {
+            if (*field(4) != 't') return reject(ChangedRequest);
+            return Publication{std::stoll(file),field(3),number};
+        }
+        if (expired()) return reject(Expired);
+        if (std::string_view(field(2)) != "verified") return reject(NotVerified);
+        auto manifest = execute("SELECT manifest_id,gen_random_uuid() FROM upload_manifests "
+                                "WHERE tenant_id=$1 AND upload_id=$2 AND verification_revision=$3",
+                                {tenant_.c_str(),upload_.c_str(),field(5)});
+        if (PQntuples(manifest.get()) != 1) throw StorageFailure("missing verified manifest");
+        const char* version = PQgetvalue(manifest.get(),0,1);
+
+        if (!base) {
+            // 空文件行不能提前加锁。由同目录名称唯一约束仲裁首次发布。
+            auto created = execute(R"SQL(
+                INSERT INTO files(tenant_id,folder_id,filename,current_version_id) VALUES($1,$2,$3,$4)
+                ON CONFLICT(tenant_id,folder_id,filename) DO NOTHING RETURNING file_id
+            )SQL", {tenant_.c_str(),field(0),field(1),version});
+            if (!PQntuples(created.get())) return reject(NameTaken);
+            file = PQgetvalue(created.get(),0,0);
+        } else {
+            auto switched = execute("UPDATE files SET current_version_id=$3 WHERE tenant_id=$1 "
+                                    "AND file_id=$2 AND current_version_id=$4 RETURNING file_id",
+                                    {tenant_.c_str(),file.c_str(),version,requested});
+            if (!PQntuples(switched.get())) {
+                // 新语句取得持锁者刚提交的版本。这里仍持有文件锁，返回一致的冲突快照。
+                auto latest = execute("SELECT version_number FROM file_versions WHERE tenant_id=$1 "
+                                      "AND file_id=$2 AND version_id=$3",
+                                      {tenant_.c_str(),file.c_str(),current.c_str()});
+                if (current == *base || !PQntuples(latest.get())) throw StorageFailure("pointer update");
+                return std::unexpected(PublishFailure{StaleBase,Publication{std::stoll(file),current,
+                    std::stoll(PQgetvalue(latest.get(),0,0))}});
+            }
+            if (number == std::numeric_limits<std::int64_t>::max()) throw StorageFailure("version overflow");
+            ++number;
+        }
+
+        // 新指针在提交前仅本事务可见。任何一步没有恰好写入一行，都让 RAII 回滚全部改动。
+        auto inserted = execute(R"SQL(
+            INSERT INTO file_versions(tenant_id,file_id,version_id,version_number,manifest_id,created_by)
+            VALUES($1,$2,$3,$4,$5,$6) RETURNING version_id
+        )SQL", {tenant_.c_str(),file.c_str(),version,std::to_string(number).c_str(),
+                 PQgetvalue(manifest.get(),0,0),actor_.c_str()});
+        if (PQntuples(inserted.get()) != 1) throw StorageFailure("version insert");
+        auto saved = execute(R"SQL(
+            UPDATE upload_sessions SET publish_status='published',base_version_id=$3,
+                   published_version_id=$4,published_at=clock_timestamp()
+            WHERE tenant_id=$1 AND upload_id=$2 AND publish_status='unpublished'
+            RETURNING published_version_id
+        )SQL", {tenant_.c_str(),upload_.c_str(),requested,version});
+        if (PQntuples(saved.get()) != 1) throw StorageFailure("publish result");
+        Publication result{std::stoll(file),version,number};
+        commit();
+        return result;
+    }
+
     ProgressResult progress(const std::optional<UploadLayout>& create) {
         bool created = false;
         if (create) {
@@ -373,13 +491,14 @@ public:
     UploadProgress snapshot(const UploadLayout& layout, bool created) {
         auto rows = execute(R"SQL(
             SELECT s.verification_status,s.verification_revision,s.verification_error,
-                   p.part_number,p.size_bytes
+                   p.part_number,p.size_bytes,s.publish_status
             FROM upload_sessions s LEFT JOIN upload_parts p USING(tenant_id,upload_id)
             WHERE s.tenant_id=$1 AND s.upload_id=$2
         )SQL", {tenant_.c_str(), upload_.c_str()});
         if (!PQntuples(rows.get())) throw StorageFailure("session disappeared");
         UploadProgress result{layout,created,0,{},
-            {PQgetvalue(rows.get(),0,0),std::stoll(PQgetvalue(rows.get(),0,1)),PQgetvalue(rows.get(),0,2)}};
+            {PQgetvalue(rows.get(),0,0),std::stoll(PQgetvalue(rows.get(),0,1)),PQgetvalue(rows.get(),0,2)},
+            PQgetvalue(rows.get(),0,5)};
         std::vector<bool> received(layout.count());
         for (int i = 0; i < PQntuples(rows.get()); ++i) {
             if (PQgetisnull(rows.get(),i,3)) continue;
@@ -570,4 +689,16 @@ void recover_verifications() { PgVerificationQueue{}.recover(); }
 std::optional<VerificationJob> claim_verification() { return PgVerificationQueue{}.claim(); }
 void finish_verification(const VerificationJob& job, Verdict verdict) {
     PgUploadWork(job.target).finish(job, verdict);
+}
+
+PublishResult publish_upload(const UploadTarget& target, const std::optional<std::string>& base) {
+    // 仅重试确认没有写入的目录变化。CommitUnknown 原样交给 HTTP 层返回 503。
+    for (int attempt=0; attempt<3; ++attempt) {
+        try {
+            return PgUploadWork(target).publish(base);
+        } catch (const PgUploadWork::Moved&) {
+            continue;
+        }
+    }
+    throw StorageFailure("unstable folder");
 }

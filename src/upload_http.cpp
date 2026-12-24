@@ -1,3 +1,4 @@
+#include "publish.hpp"
 #include "upload_http.hpp"
 #include "verification.hpp"
 #include <algorithm>
@@ -139,6 +140,7 @@ HttpResponsePtr handle_upload(const HttpRequestPtr& request, const UploadTarget&
     auto result = upload_session(target, create);
     if (!result) return rejected(result.error(), false);
     add_status(data, result->verification);
+    data["publish_status"] = result->publish_status;
     const auto& layout = result->layout;
     data["folder_id"] = Json::Int64(layout.folder);
     data["filename"] = layout.filename;
@@ -153,4 +155,43 @@ HttpResponsePtr handle_upload(const HttpRequestPtr& request, const UploadTarget&
     auto response = answer(result->created ? k201Created : k200OK, "OK", std::move(data));
     if (result->created) response->addHeader("Location", request->path());
     return response;
+}
+
+HttpResponsePtr handle_publish(const HttpRequestPtr& request, const UploadTarget& target) {
+    if (request->contentType() != CT_APPLICATION_JSON)
+        return answer(k415UnsupportedMediaType, "JSON_REQUIRED");
+    const auto json = parse_object(request->body());
+    // 区分显式 null 和遗漏字段，避免客户端漏传基准时意外创建新文件。
+    if (json.size() != 1 || !json.isMember("base_version_id"))
+        return answer(k400BadRequest, "INVALID_PUBLICATION");
+    const auto& value = json["base_version_id"];
+    std::optional<std::string> base;
+    if (!value.isNull()) {
+        if (!value.isString() || !valid_upload_id(value.asString()))
+            return answer(k400BadRequest, "INVALID_VERSION");
+        base = value.asString();
+        std::ranges::transform(*base, base->begin(), [](unsigned char c) { return std::tolower(c); });
+    }
+    auto result = publish_upload(target, base);
+    Json::Value data;
+    if (result) {
+        data["file_id"] = Json::Int64(result->file_id);
+        data["version_id"] = result->version_id;
+        data["version_number"] = Json::Int64(result->version_number);
+        return answer(k201Created, "OK", std::move(data));
+    }
+    const auto& failure = result.error();
+    switch (failure.reason) {
+        case PublishError::Hidden: return answer(k404NotFound, "PUBLISH_NOT_FOUND");
+        case PublishError::ReadOnly: return answer(k403Forbidden, "READ_ONLY");
+        case PublishError::Expired: return answer(k410Gone, "UPLOAD_EXPIRED");
+        case PublishError::NotVerified: return answer(k409Conflict, "NOT_VERIFIED");
+        case PublishError::NameTaken: return answer(k409Conflict, "NAME_TAKEN");
+        case PublishError::ChangedRequest: return answer(k409Conflict, "PUBLISH_REQUEST_CHANGED");
+        case PublishError::StaleBase:
+            data["current_version_id"] = failure.current->version_id;
+            data["current_version_number"] = Json::Int64(failure.current->version_number);
+            return answer(k409Conflict, "STALE_VERSION", std::move(data));
+    }
+    return answer(k500InternalServerError, "INTERNAL_ERROR");
 }
