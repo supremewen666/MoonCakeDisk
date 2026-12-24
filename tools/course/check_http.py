@@ -19,6 +19,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = Path(sys.argv[1]).resolve()
 STAGE = sys.argv[2]
+BASELINE = STAGE=="4.5" and sys.argv[3:]==["baseline"]
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -45,7 +46,7 @@ def token(key, **changes):
 
 @contextlib.contextmanager
 def postgres(tmp, env):
-    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4"):
+    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
         yield None
         return
     pg = shutil.which("pg_config")
@@ -59,7 +60,8 @@ def postgres(tmp, env):
     run(bindir / "initdb", "-D", cluster, "--no-locale", "-E", "UTF8", "-U", "mcd_test",
         "--auth-local=trust", "--auth-host=reject", env=env)
     ctl = [bindir / "pg_ctl", "-D", cluster, "-w"]
-    run(*ctl, "-l", tmp / "postgres.log", "-o", f"-k {tmp} -c listen_addresses='' -p 5432",
+    extra = " -c shared_preload_libraries=pg_stat_statements" if BASELINE else ""
+    run(*ctl, "-l", tmp / "postgres.log", "-o", f"-k {tmp} -c listen_addresses='' -p 5432"+extra,
         "start", env=env)
     try:
         def sql(statement):
@@ -80,14 +82,16 @@ def postgres(tmp, env):
                     control.stdin.close()
                     control.wait(timeout=3)
         sql.gate = gate
+        if BASELINE:
+            sql("CREATE EXTENSION pg_stat_statements")
         for script in ["001_create_tenant_members.sql", "005_create_tenants.sql", "006_tenant_lifecycle.sql", "007_folders.sql"]:
             sql((ROOT / "sql" / script).read_text())
-        if STAGE in ("2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
             sql((ROOT / "sql/009_uploads.sql").read_text())
-        if STAGE in ("2.4", "2.5", "3.1", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
             sql((ROOT / "sql/010_upload_verification.sql").read_text())
             sql((ROOT / "sql/011_publish.sql").read_text())
-        if STAGE in ("3.1", "3.2", "3.3", "3.4", "4.1", "4.2", "4.3", "4.4"):
+        if STAGE in ("3.1", "3.2", "3.3", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
             # 仅测试库有默认 1 GiB，生产的套餐由部署侧配置。
             sql("ALTER DATABASE postgres SET mooncake.default_quota_bytes='1073741824'")
             for migration in ("012_quota_idempotency.sql","013_quota_accounting.sql"):
@@ -828,11 +832,12 @@ def check_api(server, key, other_key, sql):
     print("通过 2.1g · GET /api/v1/me 多身份")
     if sql:
         check_tenants(sql, auth, key)
-        if STAGE in ("4.1", "4.2", "4.3", "4.4"):
+        if STAGE in ("4.1", "4.2", "4.3", "4.4", "4.5"):
             from check_storage import check_storage
             check_storage(server, sql, auth, "Bearer " + token(key, sub="91"), request,
-                          require, await_sql, wait_ready, SERVER, tmp, env, origin, ranges=STAGE in ("4.2","4.3", "4.4"),
-                          resume=STAGE in ("4.3", "4.4"), race=race, leases=STAGE=="4.4")
+                          require, await_sql, wait_ready, SERVER, tmp, env, origin, ranges=STAGE in ("4.2", "4.3", "4.4", "4.5"),
+                          resume=STAGE in ("4.3", "4.4", "4.5"), race=race, leases=STAGE in ("4.4", "4.5"),
+                          outage=STAGE=="4.5", baseline=BASELINE)
         if STAGE == "3.1":
             check_uploads(server, sql, auth, key)
         if STAGE == "3.2":
@@ -884,7 +889,7 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         storage.mkdir()
         env["MCD_UPLOAD_DIR"] = str(storage)
     from check_storage import minio
-    with (minio(tmp,env) if STAGE in ("4.1", "4.2", "4.3", "4.4") else contextlib.nullcontext()) as origin, postgres(tmp, env) as database:
+    with (minio(tmp,env) if STAGE in ("4.1", "4.2", "4.3", "4.4", "4.5") else contextlib.nullcontext()) as origin, postgres(tmp, env) as database:
         server = sp.Popen([SERVER], cwd=tmp, env=env)
         try:
             check_api(server, key, other_key, database)

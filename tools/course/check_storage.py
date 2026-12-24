@@ -27,85 +27,144 @@ def minio(tmp, env):
     user, secret = uuid.uuid4().hex, uuid.uuid4().hex
     bucket = "mcd-" + uuid.uuid4().hex
     host = f"127.0.0.1:{port}"
-    with sp.Popen([binary, "server", str(tmp/"minio"), "--address", host], cwd=tmp,
+    def launch():
+        return sp.Popen([binary, "server", str(tmp/"minio"), "--address", host], cwd=tmp,
                   env=dict(PATH=os.environ["PATH"], HOME=str(tmp), MINIO_BROWSER="off",
-                           MINIO_ROOT_USER=user, MINIO_ROOT_PASSWORD=secret)) as process:
+                           MINIO_ROOT_USER=user, MINIO_ROOT_PASSWORD=secret))
+
+    process = launch()
+    def shutdown():
+        process.terminate()
         try:
-            for _ in range(150):
-                if process.poll() is not None:
-                    raise RuntimeError("4.1 MinIO 启动失败")
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=.2):
-                        break
-                except OSError:
-                    time.sleep(.05)
-            sp.run(["curl","-fsS","--noproxy","*","--retry","4","--max-time","8","--aws-sigv4",
-                    "aws:amz:us-east-1:s3","-K","-","-X","PUT",f"http://{host}/{bucket}"],
-                   input=f'user = "{user}:{secret}"\n',text=True,check=True)
+            process.wait(5)
+        except sp.TimeoutExpired:
+            process.kill()
+            process.wait(5)
+        return process.pid
 
-            class Relay(http.server.BaseHTTPRequestHandler):
-                def log_message(self, *args):
-                    pass
+    def restart():
+        nonlocal process
+        if process.poll() is None:
+            raise RuntimeError("MinIO 未停止")
+        process=launch()
+        sp.run(["curl","-fsS","--noproxy","*","--retry","5","--retry-connrefused",
+                "--max-time","5",f"http://{host}/minio/health/ready"],check=True,stderr=sp.PIPE)
+        return process.pid
 
-                def forward(self):
-                    length = int(self.headers.get("Content-Length",0))
-                    data = self.rfile.read(length)
-                    with contextlib.closing(http.client.HTTPConnection(host,timeout=5)) as conn:
-                        headers = dict(self.headers)
-                        if self.command=="PUT" and relay.mode=="deny":
-                            # 修改签名后的对象路径，要求真实源站拒绝此写入。
-                            path = self.path + "-invalid"
-                        else:
-                            path = self.path
-                        conn.request(self.command,path,data,headers)
-                        resp = conn.getresponse()
-                        payload = resp.read()
-                        relay.events.append((self.command,self.path,resp.status))
-                        if self.command=="PUT" and relay.mode=="hold":
-                            relay.barrier.wait(timeout=3)
-                            if not relay.release.wait(timeout=3):
-                                raise RuntimeError("慢 PUT 屏障超时")
-                        if self.command=="PUT" and relay.mode in ("drop","corrupt"):
-                            self.close_connection=True
-                            return
-                        if self.command=="GET" and relay.mode=="corrupt" and payload:
-                            payload = bytes([payload[0]^1])+payload[1:]
-                        if self.command=="GET":
-                            relay.reads.append((self.headers.get("Range"),resp.status,len(payload)))
-                            if len(relay.reads)==getattr(relay,"block_read",None):
-                                relay.blocked.set()
-                                if not relay.resume_get.wait(5):
-                                    raise RuntimeError("4.3 第三片未放行")
-                        self.send_response(200 if relay.mode=="ignored" else resp.status)
-                        if resp.getheader("Content-Range"):
-                            value = resp.getheader("Content-Range")
-                            self.send_header("Content-Range","bytes 0-0/1" if relay.mode=="wrong-range" else value)
-                        self.send_header("Content-Length",resp.getheader("Content-Length") if self.command=="HEAD" else str(len(payload)))
-                        self.end_headers()
-                        self.wfile.write(payload)
-
-                do_GET = do_PUT = do_HEAD = forward
-
-            with http.server.ThreadingHTTPServer(("127.0.0.1",0),Relay) as relay:
-                relay.mode, relay.events, relay.reads = "", [], []
-                thread = threading.Thread(target=relay.serve_forever,daemon=True)
-                thread.start()
-                env.update(MCD_S3_ENDPOINT=f"http://127.0.0.1:{relay.server_port}",MCD_S3_BUCKET=bucket,
-                           MCD_S3_REGION="us-east-1",MCD_S3_ACCESS_KEY=user,MCD_S3_SECRET_KEY=secret)
-                try:
-                    yield relay
-                finally:
-                    relay.shutdown()
-                    thread.join()
-        finally:
-            process.terminate()
+    with contextlib.ExitStack() as stack:
+        stack.callback(shutdown)
+        for _ in range(150):
+            if process.poll() is not None:
+                raise RuntimeError("4.1 MinIO 启动失败")
             try:
-                process.wait(5)
-            except sp.TimeoutExpired:
-                process.kill()
+                with socket.create_connection(("127.0.0.1", port), timeout=.2):
+                    break
+            except OSError:
+                time.sleep(.05)
+        sp.run(["curl","-fsS","--noproxy","*","--retry","4","--max-time","8","--aws-sigv4",
+                "aws:amz:us-east-1:s3","-K","-","-X","PUT",f"http://{host}/{bucket}"],
+               input=f'user = "{user}:{secret}"\n',text=True,check=True)
+
+        class Relay(http.server.BaseHTTPRequestHandler):
+            # 压测期间每条下游连接复用一条上游连接。逐片短连接会耗尽 macOS 临时端口。
+            # 故障夹具仍使用独立连接，以便观察真实的 connect 拒绝。
+            def handle(self):
+                with contextlib.closing(http.client.HTTPConnection(host,timeout=5)) as upstream:
+                    self.upstream=upstream
+                    super().handle()
+
+            def log_message(self, *args):
+                pass
+
+            def forward(self):
+                length = int(self.headers.get("Content-Length",0))
+                data = self.rfile.read(length)
+                if relay.mode=="benchmark":
+                    self.protocol_version="HTTP/1.1"
+                    self.close_connection=False
+                    manager=contextlib.nullcontext(self.upstream)
+                else:
+                    self.close_connection=True
+                    self.upstream.close()
+                    manager=contextlib.closing(http.client.HTTPConnection(host,timeout=5))
+                with manager as conn:
+                    headers = dict(self.headers)
+                    if self.command=="PUT" and relay.mode=="deny":
+                        # 修改签名后的对象路径，要求真实源站拒绝此写入。
+                        path = self.path + "-invalid"
+                    else:
+                        path = self.path
+                    try:
+                        conn.request(self.command,path,data,headers)
+                    except ConnectionRefusedError:
+                        # 只把真实上游拒绝转换成网关 503。记录失败尝试，不伪造成功字节。
+                        relay.refused.append((time.monotonic(),self.path))
+                        self.send_error(503)
+                        return
+                    resp = conn.getresponse()
+                    payload = resp.read()
+                    relay.events.append((self.command,self.path,resp.status))
+                    if self.command=="PUT" and relay.mode=="hold":
+                        relay.barrier.wait(timeout=3)
+                        if not relay.release.wait(timeout=3):
+                            raise RuntimeError("慢 PUT 屏障超时")
+                    if self.command=="PUT" and relay.mode in ("drop","corrupt"):
+                        self.close_connection=True
+                        return
+                    if self.command=="GET" and relay.mode=="corrupt" and payload:
+                        payload = bytes([payload[0]^1])+payload[1:]
+                    held=False
+                    if self.command=="GET":
+                        relay.reads.append((self.headers.get("Range"),resp.status,len(payload)))
+                        if relay.mode=="saturate":
+                            held=True
+                            relay.arrivals.release()
+                            if not relay.release_all.wait(5):
+                                raise RuntimeError("4.5 并发屏障未释放")
+                        elif len(relay.reads)==getattr(relay,"block_read",None):
+                            held=True
+                            relay.blocked.set()
+                            if not relay.resume_get.wait(5):
+                                raise RuntimeError("4.3 第三片未放行")
+                    self.send_response(200 if relay.mode=="ignored" else resp.status)
+                    if resp.getheader("Content-Range"):
+                        value = resp.getheader("Content-Range")
+                        self.send_header("Content-Range","bytes 0-0/1" if relay.mode=="wrong-range" else value)
+                    self.send_header("Content-Length",resp.getheader("Content-Length") if self.command=="HEAD" else str(len(payload)))
+                    if self.close_connection:
+                        self.send_header("Connection","close")
+                    self.end_headers()
+                    if self.command=="GET" and relay.mode=="truncate-once":
+                        # 保持原 Content-Length，只发半个分片。下一次必须重新取相同范围。
+                        relay.mode=""
+                        self.wfile.write(payload[:len(payload)//2])
+                        self.close_connection=True
+                        return
+                    try:
+                        self.wfile.write(payload)
+                    except (BrokenPipeError,ConnectionResetError):
+                        # 失租或取消时客户端可能先于屏障放行关闭上游连接。
+                        if not held:
+                            raise
+                        self.close_connection=True
+
+            do_GET = do_PUT = do_HEAD = forward
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1",0),Relay) as relay:
+            relay.mode, relay.events, relay.reads = "", [], []
+            relay.shutdown_origin, relay.restart_origin, relay.refused = shutdown, restart, []
+            thread = threading.Thread(target=relay.serve_forever,daemon=True)
+            thread.start()
+            env.update(MCD_S3_ENDPOINT=f"http://127.0.0.1:{relay.server_port}",MCD_S3_BUCKET=bucket,
+                       MCD_S3_REGION="us-east-1",MCD_S3_ACCESS_KEY=user,MCD_S3_SECRET_KEY=secret)
+            try:
+                yield relay
+            finally:
+                relay.shutdown()
+                thread.join()
 
 
-def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False, resume=False, race=None, leases=False):
+def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False, resume=False, race=None, leases=False, outage=False, baseline=False):
     root = "/api/v1/tenants/1"
     folder = request(root+"/folders/root/children",201,auth,{"name":"remote"})["id"]
     port = int(env["MCD_PORT"])
@@ -293,6 +352,17 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
                 check_offsets(port,root+f"/files/{item['file_id']}/content",sample,auth,origin,require)
             if resume:
                 reconnect()
+            if baseline:
+                from baseline import measure
+                origin.mode="benchmark"
+                try:
+                    measure(port,content,auth,origin,sql,require,await_sql,original["data"]["version_id"],v8,second.pid)
+                finally:
+                    origin.mode=""
+            if outage:
+                from check_outage import check_outage
+                check_outage(port,content,auth,origin,sql,require,await_sql,original["data"]["version_id"],
+                             v8,second.pid,tmp,request)
             if leases:
                 from check_leases import check_leases
                 check_leases(port,content,auth,origin,sql,require,await_sql,race,current,v7,

@@ -2,6 +2,15 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    4.5)
+        case "${2:-}" in
+            hint) echo '提示 1：检查 src/download.hpp 的首片与后续分片失败路径，确认客户端能识别短读。'; exit 0 ;;
+            hint2) echo '提示 2：src/object_store.cpp 在 Multi 线程累计失败，半开只放一个请求，退避后重新检查租约。'; exit 0 ;;
+            fast|baseline) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.5 [fast|baseline|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.5 "${2:-}" ;;
     4.4)
         case "${2:-}" in
             hint) echo '提示 1：区分旧版准入期限与单个流的租约期限，检查 sql/014_read_leases.sql。'; exit 0 ;;
