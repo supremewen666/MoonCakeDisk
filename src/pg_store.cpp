@@ -986,3 +986,60 @@ void maintain_quota(bool audit) {
     PgQuotaMaintenance{}.uploads();
     if (audit) PgQuotaMaintenance{}.audit();
 }
+
+// 控制面只返回自有值。先验证当前成员与目录，再用目录和租户约束重查文件，
+// 单条查询固定发布指针与清单快照。全程不把连接、锁或 PGresult 交给网络回调。
+namespace {
+class DownloadWork final : public PgFolderWork {
+public:
+    using PgFolderWork::PgFolderWork;
+    std::optional<DownloadPlan> resolve(std::string file, std::string_view range) {
+        if (!lock_actor()) return {};
+        auto row = execute("SELECT folder_id FROM files WHERE tenant_id=$1 AND file_id=$2",
+                           {tenant_.c_str(),file.c_str()});
+        if (!PQntuples(row.get())) return {};
+        auto folder = std::stoll(PQgetvalue(row.get(),0,0));
+        if (!lock_folder(folder,false) || check_access(folder,false)) return {};
+        auto rows = execute(folder_sql::download_current,{tenant_.c_str(),file.c_str(),PQgetvalue(row.get(),0,0)});
+        if (!PQntuples(rows.get())) throw StorageFailure("missing manifest");
+        auto field=[&](int col) { return PQgetvalue(rows.get(),0,col); };
+        auto size=std::stoull(field(1));
+        auto selected=download::select_range(range,size);
+        DownloadPlan plan{field(0),size,selected,{}};
+        if (!selected.bytes.length) {
+            commit();
+            return plan;
+        }
+
+        // 短尾片不会改变正常步长。先验证布局，再做除法。空文件在上面返回，
+        // 因而 length-1 可安全使用，恰好读到边界时不会多请求下一片。
+        std::uint64_t stride=std::stoull(field(4));
+        if (!stride || stride>max_part_bytes || std::stoull(field(3))!=1+(size-1)/stride)
+            throw StorageFailure("manifest layout");
+        auto [offset,remaining]=selected.bytes;
+        auto first=offset/stride, last=(offset+remaining-1)/stride;
+        auto local=offset%stride;
+        // 第二条语句只使用刚才固定的不可变清单。并发发布无法混入新版本片段。
+        auto parts=execute(folder_sql::download_parts,{tenant_.c_str(),field(2),
+                           std::to_string(first).c_str(),std::to_string(last).c_str()});
+        if (PQntuples(parts.get())!=last-first+1) throw StorageFailure("missing parts");
+        for (int i=0; i<PQntuples(parts.get()); ++i) {
+            std::uint64_t length=std::stoull(PQgetvalue(parts.get(),i,1));
+            if (length!=std::min<std::uint64_t>(stride,size-(first+i)*stride) || local>=length)
+                throw StorageFailure("manifest size");
+            const auto take=std::min(remaining,length-local);
+            plan.parts.push_back({PQgetvalue(parts.get(),i,0),length,PQgetvalue(parts.get(),i,2),
+                                  {local,take}});
+            remaining-=take;
+            local=0;
+        }
+        if (remaining) throw StorageFailure("manifest incomplete");
+        commit();
+        return plan;
+    }
+};
+}
+std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
+                                             std::int64_t file, std::string_view range) {
+    return DownloadWork({tenant,actor,{}}).resolve(std::to_string(file),range);
+}

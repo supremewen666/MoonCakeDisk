@@ -1,3 +1,6 @@
+#include "pg_store.hpp"
+#include <drogon/utils/Utilities.h>
+#include "object_store.hpp"
 #include "publish.hpp"
 #include "upload_http.hpp"
 #include "verification.hpp"
@@ -127,7 +130,7 @@ HttpResponsePtr handle_upload(const HttpRequestPtr& request, const UploadTarget&
         }
         // 未启用校验线程时不能承诺异步受理，空文件同样适用。
         const char* root = std::getenv("MCD_UPLOAD_DIR");
-        if (!root || !*root) return answer(k503ServiceUnavailable, "STORAGE_UNAVAILABLE");
+        if (!remote_storage() && (!root || !*root)) return answer(k503ServiceUnavailable, "STORAGE_UNAVAILABLE");
         auto status = complete_upload(target, digest, revision);
         if (!status) return rejected(status.error(), false);
         add_status(data, *status);
@@ -217,4 +220,47 @@ Snapshot publish_response(const PublishResult& result) {
             return answer(k409Conflict, "STALE_VERSION", std::move(data));
     }
     return answer(k500InternalServerError, "INTERNAL_ERROR");
+}
+
+HttpResponsePtr start_remote_part(const HttpRequestPtr& req, const UploadTarget& target, int number,
+                                  std::function<void(FinishPart)> resume) {
+    if (req->contentType()!=CT_APPLICATION_OCTET_STREAM)
+        return answer(k415UnsupportedMediaType,"BINARY_REQUIRED");
+    auto layout = writable_upload(target);
+    if (!layout) return rejected(layout.error(),true);
+    if (number<0 || number>=layout->count()) return rejected(UploadError::BadNumber,true);
+    auto size = std::min(layout->part_bytes,layout->bytes-number*layout->part_bytes);
+    if (req->body().size()!=size) return rejected(UploadError::BadSize,true);
+    auto digest = digest_hex(req->body());
+    auto token = reserve_part(target,number,size,digest);
+    if (!token) return rejected(token.error(),true);
+    auto success = [=](bool created) {
+        Json::Value data;
+        data["upload_id"]=target.id;
+        data["part_number"]=number;
+        data["size_bytes"]=Json::UInt64(size);
+        data["sha256"]=digest;
+        return answer(created?k201Created:k200OK,"OK",std::move(data));
+    };
+    if (token->empty()) return success(false);
+
+    // 复制请求正文交给 Multi。回调只保留登记所需的值，预留过期后旧令牌不能写入。
+    // 无论提交结果是否已知，都不在回调中删除远端对象；孤儿由 11.3 对账。
+    auto id = drogon::utils::getUuid();
+    std::ranges::transform(id,id.begin(),[](unsigned char c){ return std::tolower(c); });
+    put_object(target.tenant,id,std::string(req->body()),[=](bool stored) {
+        resume([=]() -> HttpResponsePtr {
+            if (!stored) {
+                cancel_reservation(target,*token);
+                return answer(k503ServiceUnavailable,"STORAGE_UNAVAILABLE");
+            }
+            auto result = register_part(target,number,size,digest,id,*token);
+            if (!result) {
+                cancel_reservation(target,*token);
+                return rejected(result.error(),true);
+            }
+            return success(result->created);
+        });
+    });
+    return {}; // 接管回复权，第一段不再回复
 }
