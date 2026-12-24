@@ -2,6 +2,16 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    4.2)
+        case "${2:-}" in
+            hint) echo '提示 1：先把 HTTP 闭区间转换为文件偏移和长度，再映射到片内坐标。'; exit 0 ;;
+            hint2) echo '提示 2：检查 src/byte_range.hpp 的剩余长度、短尾片与溢出，再对照源站 Content-Range。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.2 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        # 在同一套远端夹具内保留 4.1 的全部断言，避免重复启动数据库和 MinIO。
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.2 ;;
     4.1)
         case "${2:-}" in
             hint) echo '提示 1：先定位上传、校验与下载各自读取的存储。'; exit 0 ;;

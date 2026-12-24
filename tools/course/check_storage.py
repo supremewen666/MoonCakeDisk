@@ -70,7 +70,12 @@ def minio(tmp, env):
                             return
                         if self.command=="GET" and relay.mode=="corrupt" and payload:
                             payload = bytes([payload[0]^1])+payload[1:]
-                        self.send_response(resp.status)
+                        if self.command=="GET":
+                            relay.reads.append((self.headers.get("Range"),resp.status,len(payload)))
+                        self.send_response(200 if relay.mode=="ignored" else resp.status)
+                        if resp.getheader("Content-Range"):
+                            value = resp.getheader("Content-Range")
+                            self.send_header("Content-Range","bytes 0-0/1" if relay.mode=="wrong-range" else value)
                         self.send_header("Content-Length",resp.getheader("Content-Length") if self.command=="HEAD" else str(len(payload)))
                         self.end_headers()
                         self.wfile.write(payload)
@@ -78,7 +83,7 @@ def minio(tmp, env):
                 do_GET = do_PUT = do_HEAD = forward
 
             with http.server.ThreadingHTTPServer(("127.0.0.1",0),Relay) as relay:
-                relay.mode, relay.events = "", []
+                relay.mode, relay.events, relay.reads = "", [], []
                 thread = threading.Thread(target=relay.serve_forever,daemon=True)
                 thread.start()
                 env.update(MCD_S3_ENDPOINT=f"http://127.0.0.1:{relay.server_port}",MCD_S3_BUCKET=bucket,
@@ -96,21 +101,21 @@ def minio(tmp, env):
                 process.kill()
 
 
-def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin):
+def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False):
     root = "/api/v1/tenants/1"
     folder = request(root+"/folders/root/children",201,auth,{"name":"remote"})["id"]
     port = int(env["MCD_PORT"])
 
-    def upload(data, mode="", name="menu.bin"):
+    def upload(data, mode="", name="menu.bin", chunk=65536):
         uid = str(uuid.uuid4())
         path = root+"/uploads/"+uid
         request(path,201,auth,dict(folder_id=folder,filename=name,file_size_bytes=len(data),
-                                   part_size_bytes=65536),method="PUT")
+                                   part_size_bytes=chunk),method="PUT")
         origin.mode=mode
         before = len(origin.events)
-        for i in range(0,len(data),65536):
-            request(path+f"/parts/{i//65536}",503 if mode=="deny" else 201,auth,
-                    data[i:i+65536],"application/octet-stream","PUT")
+        for i in range(0,len(data),chunk):
+            request(path+f"/parts/{i//chunk}",503 if mode=="deny" else 201,auth,
+                    data[i:i+chunk],"application/octet-stream","PUT")
             if mode=="deny":
                 require(origin.events[before:][0][2]==403,"未触发远端 PUT 拒绝")
                 require(sql(f"SELECT count(*) FROM upload_parts WHERE upload_id='{uid}'")=="0","失败写入登记了分片")
@@ -156,6 +161,8 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
         current,file = result["version_id"],result["file_id"]
     # 复用应用查询，加入一万份背景清单观察租户过滤与索引。数据仅在本事务内可见。
     query = (Path(__file__).resolve().parents[2]/"sql/download_current.sql").read_text()
+    part_query = (Path(__file__).resolve().parents[2]/"sql/download_parts.sql").read_text()
+    manifest = sql(f"SELECT manifest_id FROM file_versions WHERE version_id='{current}' AND tenant_id=1")
     print(sql(f"""BEGIN;
         INSERT INTO files(tenant_id,folder_id,filename,current_version_id)
             SELECT 88,1,i::text,gen_random_uuid() FROM generate_series(1,10000) i;
@@ -167,6 +174,8 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
         ANALYZE files; ANALYZE file_versions; ANALYZE upload_manifests;
         PREPARE download(bigint,bigint,bigint) AS {query};
         EXPLAIN (ANALYZE, BUFFERS) EXECUTE download(1,{file},{folder});
+        PREPARE parts(bigint,uuid,int,int) AS {part_query};
+        EXPLAIN (ANALYZE, BUFFERS) EXECUTE parts(1,'{manifest}',1,2);
         ROLLBACK;"""))
     content = root+f"/files/{file}/content"
     start = len(origin.events)
@@ -179,6 +188,10 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
     request(content,404,stranger)
     require(len(origin.events)==start,"目录 ACL 拒绝后仍触发 GET")
     read(file,v7,current)
+
+    if ranges:
+        from check_range import check_range
+        check_range(port,content,root+f"/files/{small['file_id']}/content",v7,current,auth,stranger,origin,require)
 
     # 两个 PUT 都已落到源站，但 HTTP 响应还没放行。此时读取上传进度必须成功。
     slow = root+"/uploads/"+str(uuid.uuid4())
@@ -255,5 +268,11 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
                     "0.2 配额重复")
             read(file,v8,original["data"]["version_id"])
             print(f"通过 0.2 API {second.pid} 丢响应，同键恢复唯一 v8，配额一次，耗时 {time.monotonic()-start:.3f}s")
+            if ranges:
+                from check_range import check_offsets
+                sample = bytes(range(26))
+                sample_path = upload(sample,name="offset.bin",chunk=8)
+                item = request(sample_path+"/publish",201,auth,dict(base_version_id=None))["data"]
+                check_offsets(port,root+f"/files/{item['file_id']}/content",sample,auth,origin,require)
         finally:
             second.terminate()
