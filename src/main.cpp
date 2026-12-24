@@ -446,6 +446,11 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
                 submit_database(*workers,reply,[=]() -> HttpResponsePtr {
                     auto plan=resolve_download(*tid,actor,*fid,range,version);
                     if (!plan) return failure(k404NotFound,"not_found");
+                    if (plan->gone) {
+                        auto gone=failure(k410Gone,"version_expired");
+                        gone->addHeader("Cache-Control","private, no-store");
+                        return gone;
+                    }
                     if (plan->parts.empty()) {
                         const bool outside=plan->selection.kind==download::Kind::Unsatisfiable;
                         auto empty=HttpResponse::newHttpResponse(
@@ -456,14 +461,27 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
                         empty->addHeader("X-Version-Id",plan->version);
                         return empty;
                     }
-                    if (!download::slots.try_acquire()) return failure(k503ServiceUnavailable,"busy");
+                    if (!download::slots.try_acquire()) {
+                        release_read(*tid,plan->version,plan->lease.id);
+                        return failure(k503ServiceUnavailable,"busy");
+                    }
                     auto transfer=std::make_shared<download::Stream>();
                     transfer->plan=std::move(*plan);
                     transfer->tenant=*tid;
                     transfer->connection=connection;
                     transfer->reply=reply;
+                    // 与普通 SQL 共享有界队列。续租任务不能阻塞 EventLoop 或借用请求栈。
+                    transfer->dispatch=[weak=std::weak_ptr(workers)](std::function<void()> job) {
+                        auto pool=weak.lock();
+                        if (!pool || !pool->capacity.try_acquire()) return false;
+                        pool->queue.runTaskInQueue([capacity=&pool->capacity,job=std::move(job)] {
+                            job();
+                            capacity->release();
+                        });
+                        return true;
+                    };
                     if (auto conn=connection.lock())
-                        conn->getLoop()->queueInLoop([transfer]{ transfer->next(); });
+                        conn->getLoop()->queueInLoop([transfer]{ transfer->schedule(); transfer->next(); });
                     return {};
                 });
             }, {Get, AuthFilter::classTypeName()});
