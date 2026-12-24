@@ -1,3 +1,5 @@
+#include "download.hpp"
+#include "idempotency.hpp"
 #include "upload_http.hpp"
 #include "verification.hpp"
 #include <thread>
@@ -150,7 +152,7 @@ void submit_database(DatabaseWorkers& workers, Reply reply, std::function<HttpRe
             result = failure(k500InternalServerError, "internal_error");
         }
         capacity->release();
-        reply(result);
+        if (result) reply(result); // 空指针表示异步后续步骤已接管回复
     });
 }
 
@@ -284,7 +286,14 @@ void register_membership(const std::shared_ptr<DatabaseWorkers>& workers) {
             }
             AddMemberCommand command{req->attributes()->get<AuthIdentity>("identity").user_id,
                                      *id, body["user_id"].asInt64(), body["role"].asString()};
-            submit_database(*workers, std::move(reply), [command] { return member_response(command); });
+            auto key = req->getHeader("idempotency-key");
+            if (req->headers().contains("idempotency-key") && !valid_upload_id(key))
+                return reply(failure(k400BadRequest,"invalid_idempotency_key"));
+            submit_database(*workers, std::move(reply), [command,key] {
+                if (key.empty()) return member_response(command);
+                auto saved = add_member_once(command,key);
+                return response(static_cast<HttpStatusCode>(saved.status),saved.body);
+            });
         }, {Post, AuthFilter::classTypeName()});
 
     app().registerHandler("/api/v1/tenants/{1}",
@@ -305,13 +314,17 @@ void register_membership(const std::shared_ptr<DatabaseWorkers>& workers) {
     // 待处理任务保存在 PostgreSQL。定时器只投递一批，后台慢时跳过本轮，防止堆积。
     if (std::getenv("PGHOST") && std::getenv("PGDATABASE")) {
         app().registerBeginningAdvice([workers] {
-            app().getLoop()->runEvery(1.0, [workers] {
+            app().getLoop()->runEvery(1.0, [workers, tick=0u]() mutable {
                 if (!workers->cleanup.try_acquire()) return;
-                workers->queue.runTaskInQueue([done = &workers->cleanup] {
+                workers->queue.runTaskInQueue([done = &workers->cleanup, audit=tick++ % 60 == 0] {
                     try {
                         clean_tenant_batch();
                     } catch (const std::exception&) {
                         LOG_ERROR << "tenant cleanup failed, retry on next tick";
+                    }
+                    if (remote_storage() || std::getenv("MCD_UPLOAD_DIR")) {
+                        try { maintain_quota(audit); }
+                        catch (const std::exception&) { LOG_ERROR << "quota maintenance failed"; }
                     }
                     done->release();
                 });
@@ -349,6 +362,14 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
                      << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
             reply(response);
         };
+        if (number && remote_storage()) {
+            submit_database(*workers, observed, [=] {
+                return start_remote_part(req,target,*number,[workers,observed](FinishPart finish) {
+                    submit_database(*workers,observed,std::move(finish));
+                });
+            });
+            return;
+        }
         submit_database(*workers, std::move(observed), [req, target, number, publish] {
             if (publish) return handle_publish(req, target);
             return handle_upload(req, target, number);
@@ -398,6 +419,73 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
     register_membership(workers);
     register_folders(workers);
     register_uploads(workers);
+    if (remote_storage()) {
+        app().registerHandler("/api/v1/tenants/{1}/files/{2}/content",
+            [workers](const HttpRequestPtr& req, Reply&& reply, std::string tenant, std::string file) {
+                auto tid=parse_id(tenant), fid=parse_id(file);
+                if (!tid || !fid) return reply(failure(k400BadRequest,"invalid_id"));
+                auto actor=req->attributes()->get<AuthIdentity>("identity").user_id;
+                auto connection=req->getConnectionPtr();
+                // 在原始 query 上拆分后再解码，避免映射容器先吞掉重复键。
+                // 只有真正缺省才允许选择最新版。队列按值捕获 UUID，不借用请求缓冲区。
+                std::optional<std::string> version;
+                std::string_view query=req->query();
+                while (!query.empty()) {
+                    auto end=query.find('&');
+                    auto pair=query.substr(0,end);
+                    auto eq=pair.find('=');
+                    if (drogon::utils::urlDecode(pair.substr(0,eq))=="version_id") {
+                        if (version || eq==pair.npos) return reply(failure(k400BadRequest,"invalid_version"));
+                        version=drogon::utils::urlDecode(pair.substr(eq+1));
+                        if (!valid_upload_id(*version)) return reply(failure(k400BadRequest,"invalid_version"));
+                    }
+                    if (end==query.npos) break;
+                    query.remove_prefix(end+1);
+                }
+                auto range=req->getHeader("range");
+                submit_database(*workers,reply,[=]() -> HttpResponsePtr {
+                    auto plan=resolve_download(*tid,actor,*fid,range,version);
+                    if (!plan) return failure(k404NotFound,"not_found");
+                    if (plan->gone) {
+                        auto gone=failure(k410Gone,"version_expired");
+                        gone->addHeader("Cache-Control","private, no-store");
+                        return gone;
+                    }
+                    if (plan->parts.empty()) {
+                        const bool outside=plan->selection.kind==download::Kind::Unsatisfiable;
+                        auto empty=HttpResponse::newHttpResponse(
+                            outside ? k416RequestedRangeNotSatisfiable : k200OK,CT_APPLICATION_OCTET_STREAM);
+                        empty->addHeader("Accept-Ranges","bytes");
+                        if (outside) empty->addHeader("Content-Range","bytes */"+std::to_string(plan->size));
+                        empty->addHeader("Cache-Control","private, no-store");
+                        empty->addHeader("X-Version-Id",plan->version);
+                        return empty;
+                    }
+                    if (!download::slots.try_acquire()) {
+                        release_read(*tid,plan->version,plan->lease.id);
+                        return failure(k503ServiceUnavailable,"busy");
+                    }
+                    auto transfer=std::make_shared<download::Stream>();
+                    transfer->plan=std::move(*plan);
+                    transfer->tenant=*tid;
+                    transfer->connection=connection;
+                    transfer->reply=reply;
+                    // 与普通 SQL 共享有界队列。续租任务不能阻塞 EventLoop 或借用请求栈。
+                    transfer->dispatch=[weak=std::weak_ptr(workers)](std::function<void()> job) {
+                        auto pool=weak.lock();
+                        if (!pool || !pool->capacity.try_acquire()) return false;
+                        pool->queue.runTaskInQueue([capacity=&pool->capacity,job=std::move(job)] {
+                            job();
+                            capacity->release();
+                        });
+                        return true;
+                    };
+                    if (auto conn=connection.lock())
+                        conn->getLoop()->queueInLoop([transfer]{ transfer->schedule(); transfer->next(); });
+                    return {};
+                });
+            }, {Get, AuthFilter::classTypeName()});
+    }
     app().registerHandler("/api/v1/tenants", [workers](const HttpRequestPtr& request, Reply&& reply) {
         if (request->contentType() != CT_APPLICATION_JSON) {
             return reply(failure(k415UnsupportedMediaType, "json_required"));
@@ -443,9 +531,10 @@ int main() {
         if (number < 1 || number > 65535 || std::to_string(number) != port) {
             throw std::invalid_argument("port");
         }
+        start_storage();
         register_routes(std::move(verifier));
         std::jthread verifier_worker;
-        if (!setting("MCD_UPLOAD_DIR", "").empty()) verifier_worker = std::jthread(verify_uploads);
+        if (remote_storage() || !setting("MCD_UPLOAD_DIR", "").empty()) verifier_worker = std::jthread(verify_uploads);
         drogon::app().setThreadNum(2).setClientMaxBodySize(max_part_bytes).setFileTypes({})
                      .addListener("127.0.0.1", number).run();
     } catch (const std::exception&) {

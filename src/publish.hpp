@@ -1,5 +1,6 @@
 #pragma once
 #include "upload.hpp"
+#include "idempotency.hpp"
 
 // 请求和结果中的 UUID 均由值对象持有，结果不借用 PGresult 中的缓冲区。
 struct Publication {
@@ -16,4 +17,6 @@ struct PublishFailure {
 
 using PublishResult = std::expected<Publication, PublishFailure>;
 // 空基准仅允许创建。更新从版本反查稳定身份，忽略会话中的旧路径。
-PublishResult publish_upload(const UploadTarget& target, const std::optional<std::string>& base);
+Snapshot publish_response(const PublishResult& result);
+Snapshot publish_upload(const UploadTarget& target, const std::optional<std::string>& base,
+                        const std::string& key);

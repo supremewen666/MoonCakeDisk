@@ -1,6 +1,6 @@
 # MoonCakeDisk · 架构与闯关手册
 
-**当前进度 · 3.1 已通过**　`./check 3.1` 从第 1 关复验到分片重传。下一步 3.2 校验最终内容。[第 2 关面试手册](docs/interview-level-02.md) · [第 3 关架构与面试手册](docs/interview-level-03.md)
+**当前进度 · 第一阶段 1–4 关已通过本地验收**　`./check 4.5` 完整回归，`./check 4.5 baseline` 重放 [单机基线](docs/design/phase-1-baseline.md)。下一步 5.1 Redis 连接期限与租户键隔离。[4.5 源站中断](docs/design/stage_4.5.md) · [4.4 读取租约](docs/design/stage_4.4.md) · [4.1 持久分片](docs/design/stage_4.1.md) · [4.2 单区间](docs/design/stage_4.2.md) · [4.3 固定版本续传](docs/design/stage_4.3.md) · [第 4 关面试手册](docs/interview-level-04.md) · [第 2 关面试手册](docs/interview-level-02.md) · [第 3 关架构与面试手册](docs/interview-level-03.md)
 
 **最终演示**　总部发布 v8，门店甲换节点续传 v7，门店乙首次下载得到 v8。租户 A 制造热点，租户 B 仍能完成下载。云上目标为持续超过 100,000 混合业务 QPS，实际容量待测。
 

@@ -1,3 +1,4 @@
+#include <trantor/utils/Logger.h>
 #include <limits>
 #include "publish.hpp"
 #include "verification.hpp"
@@ -115,6 +116,67 @@ public:
         active_ = true;
     }
 
+    // 同步装饰器借用当前工作单元。调用者先检查租户、成员，业务回调负责资源级授权。
+    // 空键仅为旧客户端保留。传入键时，先争用唯一索引，再在同一事务内执行业务。
+    template<class Operation>
+    Snapshot once(const std::string& tenant, const std::string& actor, const char* name,
+                  const std::string& key, const Json::Value& params, Operation&& operation) {
+        if (key.empty()) {
+            auto result = operation(nullptr);
+            if (result.status < 300) commit();
+            return result;
+        }
+        const auto encoded = Json::writeString(Json::StreamWriterBuilder{}, params);
+        const std::initializer_list<const char*> scope{tenant.c_str(),actor.c_str(),name,key.c_str()};
+        // 冲突后旧行可能刚被定时器删除。重新尝试占位，不能在没拿到资格时执行写操作。
+        for (int attempt=0; attempt<3; ++attempt) {
+            auto inserted = execute(R"SQL(
+                INSERT INTO idempotency_records(tenant_id,user_id,operation,idempotency_key,request_params)
+                VALUES($1,$2,$3,$4,$5)
+                ON CONFLICT (tenant_id,user_id,operation,idempotency_key) DO NOTHING RETURNING tenant_id
+            )SQL", {tenant.c_str(),actor.c_str(),name,key.c_str(),encoded.c_str()});
+            if (!PQntuples(inserted.get())) {
+                // READ COMMITTED 的新语句才能看见刚刚提交的赢家。
+                auto row = execute(R"SQL(
+                    SELECT expires_at<=clock_timestamp(),request_params=$5::jsonb,response_status,response_body
+                    FROM idempotency_records WHERE tenant_id=$1 AND user_id=$2 AND operation=$3
+                      AND idempotency_key=$4 FOR UPDATE
+                )SQL", {tenant.c_str(),actor.c_str(),name,key.c_str(),encoded.c_str()});
+                if (!PQntuples(row.get())) continue;
+                if (*PQgetvalue(row.get(),0,0)=='t') {
+                    execute("DELETE FROM idempotency_records WHERE tenant_id=$1 AND user_id=$2 "
+                            "AND operation=$3 AND idempotency_key=$4", scope);
+                    continue;
+                }
+                if (*PQgetvalue(row.get(),0,1)!='t') return api_error(409,"idempotency_conflict");
+                if (PQgetisnull(row.get(),0,2)) throw StorageFailure("unfinished record");
+                Snapshot saved{std::stoi(PQgetvalue(row.get(),0,2)),{}};
+                const auto* body = PQgetvalue(row.get(),0,3);
+                std::unique_ptr<Json::CharReader> reader(Json::CharReaderBuilder{}.newCharReader());
+                if (!reader->parse(body,body+PQgetlength(row.get(),0,3),&saved.body,nullptr))
+                    throw StorageFailure("invalid snapshot");
+                // 命中缓存仍须检查目标当前权限。只读返回时工作单元自动释放锁。
+                return operation(&saved);
+            }
+            execute("SAVEPOINT business");
+            auto result = operation(nullptr);
+            if (result.status >= 300) {
+                if (!result.remember_failure) return result;
+                execute("ROLLBACK TO SAVEPOINT business");
+            }
+            auto saved = execute(R"SQL(
+                UPDATE idempotency_records SET response_status=$5,response_body=$6
+                WHERE tenant_id=$1 AND user_id=$2 AND operation=$3 AND idempotency_key=$4
+                RETURNING tenant_id
+            )SQL", {tenant.c_str(),actor.c_str(),name,key.c_str(),std::to_string(result.status).c_str(),
+                     Json::writeString(Json::StreamWriterBuilder{},result.body).c_str()});
+            if (PQntuples(saved.get())!=1) throw StorageFailure("snapshot update");
+            commit();
+            return result;
+        }
+        throw StorageFailure("idempotency contention");
+    }
+
     bool lock_tenant(std::int64_t id) override {
         // 添加不同成员可以同时持有 SHARE。解散、降级等使用 UPDATE，必须等待本事务结束。
         auto row = execute("SELECT 1 FROM tenants WHERE tenant_id=$1 AND status='active' FOR SHARE",
@@ -151,6 +213,21 @@ public:
                 "WHERE tenant_id=$1", {tenant.c_str()});
         commit();
         return DissolveResult::Accepted;
+    }
+
+    // 调用方必须先锁住配额行，再删除相应预留。计数变更失败时事务会恢复被删的记录。
+    void release_bytes(const std::string& tenant, const char* bytes) {
+        auto row = execute("UPDATE tenant_quotas SET reserved_bytes=reserved_bytes-$2,"
+                           "updated_at=clock_timestamp() WHERE tenant_id=$1 RETURNING tenant_id",
+                           {tenant.c_str(),bytes});
+        if (PQntuples(row.get())!=1) throw StorageFailure("release quota");
+    }
+
+    void reclaim_expired(const std::string& tenant, const std::string& upload, const std::string& number) {
+        auto old = execute("DELETE FROM quota_reservations WHERE tenant_id=$1 AND upload_id=$2 "
+                           "AND part_number=$3 AND expires_at<=clock_timestamp() RETURNING reserved_bytes",
+                           {tenant.c_str(),upload.c_str(),number.c_str()});
+        if (PQntuples(old.get())) release_bytes(tenant,PQgetvalue(old.get(),0,0));
     }
 
     void clean_batch() {
@@ -362,21 +439,34 @@ public:
     // 释放旧目录锁后从头定位。禁止持有文件锁去追锁新目录。
     struct Moved {};
 
-    PublishResult publish(const std::optional<std::string>& base) {
+    Snapshot publish(const std::optional<std::string>& base, const std::string& key) {
+        if (!lock_actor()) return publish_response(std::unexpected(PublishFailure{PublishError::Hidden}));
+        Json::Value params;
+        params["upload_id"] = upload_;
+        params["base_version_id"] = base ? Json::Value(*base) : Json::Value();
+        return once(tenant_,actor_,"publish",key,params,[&](const Snapshot* saved) {
+            auto outcome = apply_publication(base,saved);
+            return outcome ? *outcome : publish_response(std::unexpected(outcome.error()));
+        });
+    }
+
+    std::expected<Snapshot,PublishFailure> apply_publication(const std::optional<std::string>& base,
+                                                            const Snapshot* saved_response) {
         using enum PublishError;
         auto reject = [](PublishError reason) { return std::unexpected(PublishFailure{reason}); };
-        if (!lock_actor()) return reject(Hidden);
         const char* requested = base ? base->c_str() : nullptr;
         // 先串行化同一上传的所有发布，避免两个不同目标同时消费同一清单。
         auto session = execute(R"SQL(
             SELECT folder_id,filename,verification_status,published_version_id,
-                   base_version_id IS NOT DISTINCT FROM $4::uuid,verification_revision
+                   base_version_id IS NOT DISTINCT FROM $4::uuid,verification_revision,file_size_bytes,quota_released_at
             FROM upload_sessions WHERE tenant_id=$1 AND upload_id=$2 AND user_id=$3 FOR UPDATE
         )SQL", {tenant_.c_str(),upload_.c_str(),actor_.c_str(),requested});
         if (!PQntuples(session.get())) return reject(Hidden);
         auto field = [&](int i) { return PQgetvalue(session.get(),0,i); };
         const bool replay = !PQgetisnull(session.get(),0,3);
-        const char* anchor = replay ? field(3) : requested;
+        // 缓存的旧基准冲突也必须检查原目标权限，即便此会话后来已向别处发布。
+        const char* anchor = saved_response && saved_response->status==409 ? requested :
+                             replay ? field(3) : requested;
         std::int64_t folder = std::stoll(field(0));
         std::string file;
         std::int64_t number = 1;
@@ -407,12 +497,13 @@ public:
         if (auto denied = check_access(folder,true))
             return reject(*denied == FolderError::ReadOnly ? ReadOnly : Hidden);
 
+        if (saved_response) return *saved_response;
         // 成功重放先于 TTL 和当前版本检查，但始终要求当前权限。
         if (replay) {
             if (*field(4) != 't') return reject(ChangedRequest);
-            return Publication{std::stoll(file),field(3),number};
+            return publish_response(Publication{std::stoll(file),field(3),number});
         }
-        if (expired()) return reject(Expired);
+        if (!PQgetisnull(session.get(),0,7) || expired()) return reject(Expired);
         if (std::string_view(field(2)) != "verified") return reject(NotVerified);
         auto manifest = execute("SELECT manifest_id,gen_random_uuid() FROM upload_manifests "
                                 "WHERE tenant_id=$1 AND upload_id=$2 AND verification_revision=$3",
@@ -459,9 +550,14 @@ public:
             RETURNING published_version_id
         )SQL", {tenant_.c_str(),upload_.c_str(),requested,version});
         if (PQntuples(saved.get()) != 1) throw StorageFailure("publish result");
-        Publication result{std::stoll(file),version,number};
-        commit();
-        return result;
+        // 分片入库时已经占用容量。发布只转账，历史版本继续占用，重放不会到达此处。
+        auto charged = execute(R"SQL(
+            UPDATE tenant_quotas SET uploading_bytes=uploading_bytes-$2,
+                   published_bytes=published_bytes+$2,updated_at=clock_timestamp()
+            WHERE tenant_id=$1 AND uploading_bytes>=$2 RETURNING tenant_id
+        )SQL",{tenant_.c_str(),field(6)});
+        if (PQntuples(charged.get())!=1) throw StorageFailure("quota drift");
+        return publish_response(Publication{std::stoll(file),version,number});
     }
 
     ProgressResult progress(const std::optional<UploadLayout>& create) {
@@ -582,27 +678,103 @@ public:
         commit();
     }
 
-    PartResult record(const std::string& number, const std::string& size,
-                      const std::string& digest, const std::string& object) {
-        auto layout = existing(true);
-        if (!layout) return std::unexpected(layout.error());
-        auto row = execute("INSERT INTO upload_parts(tenant_id,upload_id,part_number,size_bytes,sha256,object_id) "
-                           "VALUES($1,$2,$3,$4,decode($5,'hex'),$6) "
-                           "ON CONFLICT (tenant_id,upload_id,part_number) DO NOTHING RETURNING object_id",
-                           {tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str(),digest.c_str(),object.c_str()});
-        const bool created = PQntuples(row.get()) == 1;
-        if (!created) {
-            auto same = execute("SELECT 1 FROM upload_parts WHERE tenant_id=$1 AND upload_id=$2 "
-                                "AND part_number=$3 AND size_bytes=$4 AND sha256=decode($5,'hex')",
+    // 会话共享锁只覆盖短事务，避免过期回收与登记交错。磁盘 I/O 由调用者在两段事务间完成。
+    std::optional<UploadError> protect_part() {
+        if (!lock_actor()) return UploadError::Hidden;
+        auto row = execute("SELECT folder_id,quota_released_at FROM upload_sessions "
+                           "WHERE tenant_id=$1 AND upload_id=$2 AND user_id=$3 FOR SHARE",
+                           {tenant_.c_str(),upload_.c_str(),actor_.c_str()});
+        if (!PQntuples(row.get())) return UploadError::Hidden;
+        auto folder = std::stoll(PQgetvalue(row.get(),0,0));
+        if (!lock_folder(folder,false)) return UploadError::Hidden;
+        if (auto denied=check_access(folder,true))
+            return *denied==FolderError::ReadOnly ? UploadError::ReadOnly : UploadError::Hidden;
+        if (!PQgetisnull(row.get(),0,1) || expired()) return UploadError::Expired;
+        return {};
+    }
+
+    void lock_capacity() {
+        auto row = execute("SELECT tenant_id FROM tenant_quotas WHERE tenant_id=$1 FOR UPDATE",
+                           {tenant_.c_str()});
+        if (!PQntuples(row.get())) throw StorageFailure("missing tenant quota");
+    }
+
+    // 返回空字符串表示已经登记相同内容，调用者应直接返回 200，即使租户空间已满。
+    Reservation reserve(const std::string& number, const std::string& size, const std::string& digest) {
+        if (auto error=protect_part()) return std::unexpected(*error);
+        auto duplicate = [&]() -> std::optional<Reservation> {
+            auto part = execute("SELECT size_bytes=$4 AND sha256=decode($5,'hex') FROM upload_parts "
+                                "WHERE tenant_id=$1 AND upload_id=$2 AND part_number=$3",
                                 {tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str(),digest.c_str()});
-            if (!PQntuples(same.get())) return std::unexpected(UploadError::Conflict);
-        }
-        // 提交前完成可能分配内存的结果构造，提交成功后只移动已有结果。
-        StoredPart result{digest,created};
-        // 冲突重放没有业务写入，作用域结束自动释放读锁。
-        if (created) commit();
+            if (!PQntuples(part.get())) return {};
+            if (*PQgetvalue(part.get(),0,0)=='t') return Reservation{std::string{}};
+            return Reservation{std::unexpected(UploadError::Conflict)};
+        };
+        // 普通快照只排除明显超额的新片。已经登记或正在预留的同片必须走重放与回收路径。
+        auto full = execute(R"SQL(
+            SELECT 1 FROM tenant_quotas q WHERE tenant_id=$1
+            AND quota_limit_bytes-published_bytes-uploading_bytes-reserved_bytes < $4
+            AND NOT EXISTS(SELECT FROM upload_parts WHERE tenant_id=$1 AND upload_id=$2 AND part_number=$3)
+            AND NOT EXISTS(SELECT FROM quota_reservations WHERE tenant_id=$1 AND upload_id=$2 AND part_number=$3)
+        )SQL",{tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str()});
+        if (PQntuples(full.get())) return std::unexpected(UploadError::Full);
+        if (auto result=duplicate()) return *result;
+
+        // 先锁配额，等待期间其他上传可能已经完成。新快照再查一次，避免重传重复扣费。
+        lock_capacity();
+        if (auto result=duplicate()) return *result;
+        reclaim_expired(tenant_,upload_,number);
+        auto token = execute(R"SQL(
+            INSERT INTO quota_reservations(tenant_id,upload_id,part_number,reserved_bytes,created_at,expires_at)
+            VALUES($1,$2,$3,$4,statement_timestamp(),statement_timestamp()+interval '10 seconds')
+            ON CONFLICT(tenant_id,upload_id,part_number) DO NOTHING RETURNING reservation_id
+        )SQL",{tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str()});
+        if (!PQntuples(token.get())) return std::unexpected(UploadError::Busy);
+        auto charged = execute(R"SQL(
+            UPDATE tenant_quotas SET reserved_bytes=reserved_bytes+$2,updated_at=clock_timestamp()
+            WHERE tenant_id=$1 AND quota_limit_bytes-published_bytes-uploading_bytes-reserved_bytes >= $2
+            RETURNING tenant_id
+        )SQL",{tenant_.c_str(),size.c_str()});
+        if (!PQntuples(charged.get())) return std::unexpected(UploadError::Full);
+        std::string id = PQgetvalue(token.get(),0,0);
+        commit();
+        return id;
+    }
+
+    void cancel(const std::string& token) {
+        lock_capacity();
+        auto removed = execute("DELETE FROM quota_reservations WHERE tenant_id=$1 AND upload_id=$2 "
+                               "AND reservation_id=$3 RETURNING reserved_bytes",
+                               {tenant_.c_str(),upload_.c_str(),token.c_str()});
+        if (!PQntuples(removed.get())) return;
+        release_bytes(tenant_,PQgetvalue(removed.get(),0,0));
+        commit();
+    }
+
+    PartResult record(const std::string& number, const std::string& size, const std::string& digest,
+                      const std::string& object, const std::string& token) {
+        if (auto error=protect_part()) return std::unexpected(*error);
+        lock_capacity();
+        // 按 token、逻辑片和截止时间消费一次。旧令牌既不能登记，也不能抵扣新令牌的容量。
+        auto consumed = execute(R"SQL(
+            DELETE FROM quota_reservations WHERE tenant_id=$1 AND upload_id=$2 AND part_number=$3
+              AND reserved_bytes=$4 AND reservation_id=$5 AND expires_at>clock_timestamp()
+            RETURNING reservation_id
+        )SQL",{tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str(),token.c_str()});
+        if (!PQntuples(consumed.get())) return std::unexpected(UploadError::Lost);
+        auto row = execute("INSERT INTO upload_parts(tenant_id,upload_id,part_number,size_bytes,sha256,object_id) "
+                           "VALUES($1,$2,$3,$4,decode($5,'hex'),$6) RETURNING object_id",
+                           {tenant_.c_str(),upload_.c_str(),number.c_str(),size.c_str(),digest.c_str(),object.c_str()});
+        if (PQntuples(row.get())!=1) throw StorageFailure("register part");
+        auto moved = execute("UPDATE tenant_quotas SET reserved_bytes=reserved_bytes-$2,"
+                             "uploading_bytes=uploading_bytes+$2,updated_at=clock_timestamp() "
+                             "WHERE tenant_id=$1 RETURNING tenant_id",{tenant_.c_str(),size.c_str()});
+        if (PQntuples(moved.get())!=1) throw StorageFailure("confirm quota");
+        StoredPart result{digest,true};
+        commit();
         return result;
     }
+
 };
 }  // namespace
 
@@ -638,12 +810,95 @@ std::expected<UploadLayout, UploadError> writable_upload(const UploadTarget& tar
     return PgUploadWork(target).existing(true);
 }
 
+Reservation reserve_part(const UploadTarget& target, int number, std::int64_t bytes, const std::string& digest) {
+    return PgUploadWork(target).reserve(std::to_string(number),std::to_string(bytes),digest);
+}
+
+void cancel_reservation(const UploadTarget& target, const std::string& token) {
+    PgUploadWork(target).cancel(token);
+}
+
 PartResult register_part(const UploadTarget& target, int number, std::int64_t bytes,
-                         const std::string& digest, const std::string& object_id) {
-    return PgUploadWork(target).record(std::to_string(number), std::to_string(bytes), digest, object_id);
+                         const std::string& digest, const std::string& object_id, const std::string& token) {
+    return PgUploadWork(target).record(std::to_string(number),std::to_string(bytes),digest,object_id,token);
 }
 
 namespace {
+// 每个方法只持有一个短事务。不同任务独立提交，扫描失败不会重复释放已回收的容量。
+class PgQuotaMaintenance final : public PgWork {
+public:
+    void keys() {
+        execute(R"SQL(
+            DELETE FROM idempotency_records WHERE ctid IN (
+                SELECT ctid FROM idempotency_records WHERE expires_at<=statement_timestamp()
+                ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)
+        )SQL");
+        commit();
+    }
+
+    void reservations() {
+        // 先选候选租户，再锁计数器。只消费仍过期的 UUID，和业务路径同序加锁。
+        auto candidate = execute("SELECT tenant_id FROM quota_reservations WHERE expires_at<=statement_timestamp() "
+                                 "ORDER BY expires_at LIMIT 1");
+        if (!PQntuples(candidate.get())) return;
+        std::string tenant = PQgetvalue(candidate.get(),0,0);
+        auto lock = execute("SELECT tenant_id FROM tenant_quotas WHERE tenant_id=$1 FOR UPDATE SKIP LOCKED",
+                            {tenant.c_str()});
+        if (!PQntuples(lock.get())) return;
+        auto expired = execute(R"SQL(
+            WITH released AS (
+                DELETE FROM quota_reservations WHERE tenant_id=$1 AND reservation_id IN (
+                    SELECT reservation_id FROM quota_reservations WHERE tenant_id=$1
+                    AND expires_at<=statement_timestamp() ORDER BY expires_at LIMIT 100)
+                RETURNING reserved_bytes)
+            SELECT sum(reserved_bytes) FROM released
+        )SQL",{tenant.c_str()});
+        if (!PQgetisnull(expired.get(),0,0)) release_bytes(tenant,PQgetvalue(expired.get(),0,0));
+        commit();
+    }
+
+    void uploads() {
+        // 与分片登记共享会话行协议。锁定后用新快照复核最后进度，绝不释放正式版本。
+        auto candidate = execute(R"SQL(
+            SELECT tenant_id,upload_id FROM upload_sessions s
+            WHERE publish_status='unpublished' AND quota_released_at IS NULL
+            AND created_at<=statement_timestamp()-interval '24 hours'
+            AND (created_at<=statement_timestamp()-interval '168 hours' OR NOT EXISTS(
+                SELECT FROM upload_parts p WHERE p.tenant_id=s.tenant_id AND p.upload_id=s.upload_id
+                AND p.stored_at>statement_timestamp()-interval '24 hours'))
+            ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED
+        )SQL");
+        if (!PQntuples(candidate.get())) return;
+        auto tenant = PQgetvalue(candidate.get(),0,0);
+        auto upload = PQgetvalue(candidate.get(),0,1);
+        auto released = execute(R"SQL(
+            UPDATE upload_sessions s SET quota_released_at=clock_timestamp()
+            WHERE tenant_id=$1 AND upload_id=$2 AND publish_status='unpublished' AND quota_released_at IS NULL
+            AND (created_at<=statement_timestamp()-interval '168 hours' OR NOT EXISTS(
+                SELECT FROM upload_parts p WHERE p.tenant_id=s.tenant_id AND p.upload_id=s.upload_id
+                AND p.stored_at>statement_timestamp()-interval '24 hours'))
+            RETURNING (SELECT coalesce(sum(size_bytes),0) FROM upload_parts WHERE tenant_id=$1 AND upload_id=$2)
+        )SQL",{tenant,upload});
+        if (!PQntuples(released.get())) return;
+        auto updated = execute("UPDATE tenant_quotas SET uploading_bytes=uploading_bytes-$2,"
+                               "updated_at=clock_timestamp() WHERE tenant_id=$1 RETURNING tenant_id",
+                               {tenant,PQgetvalue(released.get(),0,0)});
+        if (!PQntuples(updated.get())) throw StorageFailure("expired upload quota");
+        commit();
+    }
+
+    void audit() {
+        // 一个 SELECT 的快照覆盖明细和聚合值，避免拆分查询造成误报。仅告警，不修账。
+        auto drift = execute(R"SQL(
+            SELECT f.tenant_id FROM quota_facts f LEFT JOIN tenant_quotas q USING(tenant_id)
+            WHERE (q.published_bytes,q.uploading_bytes,q.reserved_bytes) IS DISTINCT FROM
+                  (f.published_bytes,f.uploading_bytes,f.reserved_bytes) LIMIT 20
+        )SQL");
+        for (int i=0; i<PQntuples(drift.get()); ++i)
+            LOG_ERROR << "quota_drift tenant_id=" << PQgetvalue(drift.get(),i,0);
+    }
+};
+
 class PgVerificationQueue final : public PgWork {
 public:
     // 仅单实例、单消费者可执行全局恢复。已成功提交的 verified 绝不会被重新排队。
@@ -691,14 +946,164 @@ void finish_verification(const VerificationJob& job, Verdict verdict) {
     PgUploadWork(job.target).finish(job, verdict);
 }
 
-PublishResult publish_upload(const UploadTarget& target, const std::optional<std::string>& base) {
+Snapshot publish_upload(const UploadTarget& target, const std::optional<std::string>& base, const std::string& key) {
     // 仅重试确认没有写入的目录变化。CommitUnknown 原样交给 HTTP 层返回 503。
     for (int attempt=0; attempt<3; ++attempt) {
         try {
-            return PgUploadWork(target).publish(base);
+            return PgUploadWork(target).publish(base,key);
         } catch (const PgUploadWork::Moved&) {
             continue;
         }
     }
     throw StorageFailure("unstable folder");
+}
+
+Snapshot add_member_once(const AddMemberCommand& command, const std::string& key) {
+    if (command.role!="member" && command.role!="admin") return api_error(400,"invalid_role");
+    PgWork tx;
+    if (!tx.lock_tenant(command.tenant_id)) return api_error(404,"tenant_not_found");
+    if (tx.find_role(command.tenant_id,command.actor_id)!="admin") return api_error(403,"forbidden");
+    Json::Value params;
+    params["user_id"] = Json::Int64(command.target_user_id);
+    params["role"] = command.role;
+    return tx.once(std::to_string(command.tenant_id),std::to_string(command.actor_id),
+                   "add_member",key,params,[&](const Snapshot* cached) -> Snapshot {
+        if (cached) return *cached;
+        if (!tx.try_insert({command.tenant_id,command.target_user_id,command.role}))
+            return api_error(409,"already_member");
+        Json::Value body;
+        body["code"] = 0;
+        body["message"] = "success";
+        body["data"] = params;
+        body["data"]["tenant_id"] = Json::Int64(command.tenant_id);
+        return {201,std::move(body)};
+    });
+}
+
+void maintain_quota(bool audit) {
+    PgQuotaMaintenance{}.keys();
+    PgQuotaMaintenance{}.reservations();
+    PgQuotaMaintenance{}.uploads();
+    if (audit) PgQuotaMaintenance{}.audit();
+}
+
+// 控制面只返回自有值。先验证当前成员与目录，再用目录和租户约束重查文件，
+// 单条查询固定发布指针与清单快照。全程不把连接、锁或 PGresult 交给网络回调。
+namespace {
+class DownloadWork final : public PgFolderWork {
+public:
+    using PgFolderWork::PgFolderWork;
+    std::optional<DownloadPlan> resolve(std::string file, std::string_view range,
+                                        const std::optional<std::string>& version) {
+        if (!lock_actor()) return {};
+        auto row = execute("SELECT folder_id FROM files WHERE tenant_id=$1 AND file_id=$2",
+                           {tenant_.c_str(),file.c_str()});
+        if (!PQntuples(row.get())) return {};
+        auto folder = std::stoll(PQgetvalue(row.get(),0,0));
+        if (!lock_folder(folder,false) || check_access(folder,false)) return {};
+        // UUID 只决定读哪份内容。两条路径共用上面的当前成员和 ACL 检查，
+        // 必须先通过授权再解析 Range，避免用 416 泄露受限文件的大小。
+        const char* directory=PQgetvalue(row.get(),0,0);
+        // 最新指针与替换事务互斥。等锁后再取新快照，不能拿旧指针回答最新版请求。
+        if (!version) execute("SELECT 1 FROM files WHERE tenant_id=$1 AND file_id=$2 FOR SHARE",
+                              {tenant_.c_str(),file.c_str()});
+        auto rows = version
+            ? execute(folder_sql::download_version,{tenant_.c_str(),file.c_str(),directory,version->c_str()})
+            : execute(folder_sql::download_current,{tenant_.c_str(),file.c_str(),directory});
+        if (version && !PQntuples(rows.get())) return {};
+        if (PQntuples(rows.get())!=1) throw StorageFailure("invalid manifest count");
+        auto field=[&](int col) { return PQgetvalue(rows.get(),0,col); };
+        // 4.4-01 先锁稳定存在的生命周期行，直到租约插入提交。GC 必须取同一行排他锁。
+        // 等锁之后再读主库时间。只有已授权且确属本文件的历史版本才能返回 410。
+        auto lock=execute("SELECT 1 FROM version_lifetime WHERE tenant_id=$1 AND version_id=$2 FOR SHARE",
+                          {tenant_.c_str(),field(0)});
+        if (!PQntuples(lock.get())) throw StorageFailure("missing lifetime");
+        auto live=execute("SELECT 1 FROM version_lifetime WHERE tenant_id=$1 AND version_id=$2 "
+                          "AND NOT released AND (retain_until IS NULL OR retain_until>read_clock())",
+                          {tenant_.c_str(),field(0)});
+        if (!PQntuples(live.get())) {
+            DownloadPlan expired{};
+            expired.gone=true;
+            return expired;
+        }
+        auto size=std::stoull(field(1));
+        auto selected=download::select_range(range,size);
+        DownloadPlan plan{field(0),size,selected,{}};
+        if (!selected.bytes.length) {
+            commit();
+            return plan;
+        }
+
+        // 短尾片不会改变正常步长。先验证布局，再做除法。空文件在上面返回，
+        // 因而 length-1 可安全使用，恰好读到边界时不会多请求下一片。
+        std::uint64_t stride=std::stoull(field(4));
+        if (!stride || stride>max_part_bytes || std::stoull(field(3))!=1+(size-1)/stride)
+            throw StorageFailure("manifest layout");
+        auto [offset,remaining]=selected.bytes;
+        auto first=offset/stride, last=(offset+remaining-1)/stride;
+        auto local=offset%stride;
+        // 第二条语句只使用刚才固定的不可变清单。并发发布无法混入新版本片段。
+        auto parts=execute(folder_sql::download_parts,{tenant_.c_str(),field(2),
+                           std::to_string(first).c_str(),std::to_string(last).c_str()});
+        if (PQntuples(parts.get())!=last-first+1) throw StorageFailure("missing parts");
+        for (int i=0; i<PQntuples(parts.get()); ++i) {
+            std::uint64_t length=std::stoull(PQgetvalue(parts.get(),i,1));
+            if (length!=std::min<std::uint64_t>(stride,size-(first+i)*stride) || local>=length)
+                throw StorageFailure("manifest size");
+            const auto take=std::min(remaining,length-local);
+            plan.parts.push_back({PQgetvalue(parts.get(),i,0),length,PQgetvalue(parts.get(),i,2),
+                                  {local,take}});
+            remaining-=take;
+            local=0;
+        }
+        if (remaining) throw StorageFailure("manifest incomplete");
+        // 空文件、416 无对象 I/O，前面直接提交。以请求发出前的单调时间覆盖数据库往返。
+        plan.lease.start=std::chrono::steady_clock::now();
+        auto grant=execute("INSERT INTO read_leases(tenant_id,version_id,expires_at) "
+                           "VALUES($1,$2,read_clock()+lease_ms()*interval '1 ms') RETURNING lease_id,lease_ms()",
+                           {tenant_.c_str(),field(0)});
+        if (PQntuples(grant.get())!=1) throw StorageFailure("lease grant");
+        plan.lease.id=PQgetvalue(grant.get(),0,0);
+        plan.lease.ttl=std::chrono::milliseconds(std::stoi(PQgetvalue(grant.get(),0,1)));
+        commit();
+        return plan;
+    }
+};
+}
+std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
+                                             std::int64_t file, std::string_view range,
+                                             const std::optional<std::string>& version) {
+    return DownloadWork({tenant,actor,{}}).resolve(std::to_string(file),range,version);
+}
+
+// 续租与准入共享版本锁。过期只阻止新流，原流必须持有仍然有效的同一个 UUID。
+// 释放和续租都不允许 INSERT，迟到的任务无法复活已经关闭的流。
+namespace {
+struct ReadTransaction final : PgWork {
+    using PgWork::execute;
+};
+}
+Renewal renew_read(std::int64_t tenant, const std::string& version, const ReadLease& lease) {
+    ReadTransaction tx;
+    const auto t=std::to_string(tenant);
+    auto life=tx.execute("SELECT 1 FROM version_lifetime WHERE tenant_id=$1 AND version_id=$2 "
+                         "AND NOT released FOR SHARE",{t.c_str(),version.c_str()});
+    if (!PQntuples(life.get())) return Renewal::Lost;
+    auto row=tx.execute("SELECT 1 FROM read_leases WHERE tenant_id=$1 AND version_id=$2 AND lease_id=$3 "
+                        "FOR UPDATE",{t.c_str(),version.c_str(),lease.id.c_str()});
+    if (!PQntuples(row.get())) return Renewal::Lost;
+    auto result=tx.execute("UPDATE read_leases SET expires_at=read_clock()+$4::int*interval '1 ms' "
+                           "WHERE tenant_id=$1 AND version_id=$2 AND lease_id=$3 "
+                           "AND expires_at>read_clock() RETURNING 1",
+                           {t.c_str(),version.c_str(),lease.id.c_str(),std::to_string(lease.ttl.count()).c_str()});
+    if (!PQntuples(result.get())) return Renewal::Lost;
+    tx.commit();
+    return Renewal::Extended;
+}
+
+void release_read(std::int64_t tenant, const std::string& version, const std::string& id) {
+    ReadTransaction tx;
+    tx.execute("DELETE FROM read_leases WHERE tenant_id=$1 AND version_id=$2 AND lease_id=$3",
+               {std::to_string(tenant).c_str(),version.c_str(),id.c_str()});
+    tx.commit();
 }

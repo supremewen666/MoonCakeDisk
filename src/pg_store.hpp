@@ -30,5 +30,40 @@ AclResult set_folder_acl(FolderTarget target, std::int64_t user, const std::stri
 #include "upload.hpp"
 
 std::expected<UploadLayout, UploadError> writable_upload(const UploadTarget& target);
+using Reservation = std::expected<std::string,UploadError>;
+Reservation reserve_part(const UploadTarget&, int number, std::int64_t bytes, const std::string& digest);
+void cancel_reservation(const UploadTarget&, const std::string& token);
 PartResult register_part(const UploadTarget& target, int number, std::int64_t bytes,
-                         const std::string& digest, const std::string& object_id);
+                         const std::string& digest, const std::string& object_id, const std::string& token);
+
+void maintain_quota(bool audit);
+
+#include "verification.hpp"
+#include "byte_range.hpp"
+struct ChunkRead {
+    std::string object;
+    std::uint64_t size;
+    std::string digest;
+    download::ByteRange slice; // 片内坐标，不能与 selection 的文件坐标混用
+};
+#include <chrono>
+struct ReadLease {
+    std::string id;
+    std::chrono::milliseconds ttl{};
+    std::chrono::steady_clock::time_point start{};
+};
+enum class Renewal { Extended, Lost, Retry };
+Renewal renew_read(std::int64_t tenant, const std::string& version, const ReadLease& lease);
+void release_read(std::int64_t tenant, const std::string& version, const std::string& id);
+
+struct DownloadPlan {
+    std::string version;
+    std::uint64_t size;
+    download::Selection selection;
+    std::vector<ChunkRead> parts;
+    ReadLease lease{};
+    bool gone = false;
+};
+std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
+                                             std::int64_t file, std::string_view range,
+                                             const std::optional<std::string>& version);

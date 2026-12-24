@@ -2,6 +2,68 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    4.5)
+        case "${2:-}" in
+            hint) echo '提示 1：检查 src/download.hpp 的首片与后续分片失败路径，确认客户端能识别短读。'; exit 0 ;;
+            hint2) echo '提示 2：src/object_store.cpp 在 Multi 线程累计失败，半开只放一个请求，退避后重新检查租约。'; exit 0 ;;
+            fast|baseline) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.5 [fast|baseline|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.5 "${2:-}" ;;
+    4.4)
+        case "${2:-}" in
+            hint) echo '提示 1：区分旧版准入期限与单个流的租约期限，检查 sql/014_read_leases.sql。'; exit 0 ;;
+            hint2) echo '提示 2：锁同一生命周期行后重新查租约。src/download.hpp 续租确认前不能移动本地截止时间。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.4 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.4 ;;
+    4.3)
+        case "${2:-}" in
+            hint) echo '提示 1：当前文件决定权限，历史版本决定字节。检查 sql/download_version.sql 是否混淆了两者。'; exit 0 ;;
+            hint2) echo '提示 2：沿用 download_current.sql 的投影，按租户、文件和目录约束归属，用 $4 选择版本，再按租户和清单 ID 取清单。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.3 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.3 ;;
+    4.2)
+        case "${2:-}" in
+            hint) echo '提示 1：先把 HTTP 闭区间转换为文件偏移和长度，再映射到片内坐标。'; exit 0 ;;
+            hint2) echo '提示 2：检查 src/byte_range.hpp 的剩余长度、短尾片与溢出，再对照源站 Content-Range。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.2 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        # 在同一套远端夹具内保留 4.1 的全部断言，避免重复启动数据库和 MinIO。
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.2 ;;
+    4.1)
+        case "${2:-}" in
+            hint) echo '提示 1：先定位上传、校验与下载各自读取的存储。'; exit 0 ;;
+            hint2) echo '提示 2：检查 src/object_store.cpp 的租户键和 HEAD，再核对 src/download.hpp 的固定清单与流控。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.1 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.1 ;;
+    3.4)
+        case "${2:-}" in
+            hint) echo '提示 1：把同键重复和不同键重复分开。检查发布前后的总占用。'; exit 0 ;;
+            hint2) echo '提示 2：响应、版本和配额同事务，回放先鉴权。旧 UUID 不得释放新预留。'; exit 0 ;;
+            "") ./check 3.4a ;;
+            *) echo '用法 ./check 3.4 [hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec ctest --preset dev -R '^http_3[.]4$' --no-tests=error -V ;;
+    3.4a)
+        case "${2:-}" in
+            hint|hint2) exec python3 tools/course/check_quota.py "$2" ;;
+            fast) ;;
+            "") ./check 3.3 ;;
+            *) echo '用法 ./check 3.4a [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 3.4a ;;
     3.3)
         case "${2:-}" in
             hint|hint2) echo '提示 1：预读路径可能失效，锁住文件后再核对目录。' ;;

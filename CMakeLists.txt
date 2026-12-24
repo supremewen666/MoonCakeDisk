@@ -33,7 +33,10 @@ endif()
 find_package(PostgreSQL REQUIRED)
 # 直接复用第 1 关 SQL，修改 SQL 后自动重新生成头文件。
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    sql/003_read_folder.sql sql/004_create_child.sql sql/008_folder_access.sql)
+    sql/003_read_folder.sql sql/004_create_child.sql sql/008_folder_access.sql sql/download_current.sql sql/download_parts.sql sql/download_version.sql)
+file(READ sql/download_version.sql download_version)
+file(READ sql/download_parts.sql download_parts)
+file(READ sql/download_current.sql download_current)
 file(READ sql/003_read_folder.sql read_folder)
 file(READ sql/004_create_child.sql create_child)
 file(READ sql/008_folder_access.sql folder_access)
@@ -41,12 +44,14 @@ configure_file(src/folder_sql.hpp.in folder_sql.hpp @ONLY)
 add_executable(mooncakedisk src/main.cpp src/create_tenant.cpp src/pg_store.cpp src/folder.cpp
     src/verification.cpp src/upload.cpp src/upload_http.cpp)
 target_include_directories(mooncakedisk PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(mooncakedisk PRIVATE mooncake_auth Drogon::Drogon PostgreSQL::PostgreSQL)
+find_package(CURL 7.75 REQUIRED)
+target_sources(mooncakedisk PRIVATE src/object_store.cpp)
+target_link_libraries(mooncakedisk PRIVATE CURL::libcurl mooncake_auth Drogon::Drogon PostgreSQL::PostgreSQL)
 
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-    foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5 3.1 3.2a 3.2 3.3)
+    foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5 3.1 3.2a 3.2 3.3 3.4a 3.4)
         add_test(NAME http_${stage}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/course/check_http.py"
                     $<TARGET_FILE:mooncakedisk> ${stage})

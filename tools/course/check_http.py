@@ -19,6 +19,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = Path(sys.argv[1]).resolve()
 STAGE = sys.argv[2]
+BASELINE = STAGE=="4.5" and sys.argv[3:]==["baseline"]
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -45,7 +46,7 @@ def token(key, **changes):
 
 @contextlib.contextmanager
 def postgres(tmp, env):
-    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2", "3.3"):
+    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
         yield None
         return
     pg = shutil.which("pg_config")
@@ -59,7 +60,8 @@ def postgres(tmp, env):
     run(bindir / "initdb", "-D", cluster, "--no-locale", "-E", "UTF8", "-U", "mcd_test",
         "--auth-local=trust", "--auth-host=reject", env=env)
     ctl = [bindir / "pg_ctl", "-D", cluster, "-w"]
-    run(*ctl, "-l", tmp / "postgres.log", "-o", f"-k {tmp} -c listen_addresses='' -p 5432",
+    extra = " -c shared_preload_libraries=pg_stat_statements" if BASELINE else ""
+    run(*ctl, "-l", tmp / "postgres.log", "-o", f"-k {tmp} -c listen_addresses='' -p 5432"+extra,
         "start", env=env)
     try:
         def sql(statement):
@@ -80,20 +82,31 @@ def postgres(tmp, env):
                     control.stdin.close()
                     control.wait(timeout=3)
         sql.gate = gate
+        if BASELINE:
+            sql("CREATE EXTENSION pg_stat_statements")
         for script in ["001_create_tenant_members.sql", "005_create_tenants.sql", "006_tenant_lifecycle.sql", "007_folders.sql"]:
             sql((ROOT / "sql" / script).read_text())
-        if STAGE in ("2.4", "2.5", "3.1", "3.2a", "3.2", "3.3"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
             sql((ROOT / "sql/009_uploads.sql").read_text())
-        if STAGE in ("2.4", "2.5", "3.1", "3.2", "3.3"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
             sql((ROOT / "sql/010_upload_verification.sql").read_text())
             sql((ROOT / "sql/011_publish.sql").read_text())
+        if STAGE in ("3.1", "3.2", "3.3", "3.4", "4.1", "4.2", "4.3", "4.4", "4.5"):
+            # 仅测试库有默认 1 GiB，生产的套餐由部署侧配置。
+            sql("ALTER DATABASE postgres SET mooncake.default_quota_bytes='1073741824'")
+            for migration in ("012_quota_idempotency.sql","013_quota_accounting.sql"):
+                sql((ROOT / "sql" / migration).read_text())
+            if STAGE.startswith("4."):
+                sql((ROOT / "sql/014_read_leases.sql").read_text())
         yield sql
     finally:
         run(*ctl, "-m", "fast", "stop", env=env)
 
 
-def request(path, status, auth=None, body=None, media="application/json", method=None):
+def request(path, status, auth=None, body=None, media="application/json", method=None, key=None):
     headers = {"Content-Type": media}
+    if key is not None:
+        headers["Idempotency-Key"] = key
     if auth:
         headers["Authorization"] = auth
     if isinstance(body, dict):
@@ -605,6 +618,10 @@ def check_uploads(server, sql, auth, key):
         try:
             wait_ready(restarted)
             progress(crash, [1,2], 4)
+            # 3.4 未确认的预留在 SIGKILL 后仍受 10 秒期限保护，推进夹具时钟再重试。
+            require(put(crash, 1, b"redo", 409)["code"] == "PART_IN_PROGRESS", "持有者退出后预留不应提前消失")
+            sql("UPDATE quota_reservations SET created_at=now()-interval '12 seconds', "
+                "expires_at=now()-interval '2 seconds'")
             put(crash, 1, b"redo")
             progress(crash, [2], 8)
             refs = set(sql("SELECT object_id FROM upload_parts").splitlines())
@@ -815,10 +832,20 @@ def check_api(server, key, other_key, sql):
     print("通过 2.1g · GET /api/v1/me 多身份")
     if sql:
         check_tenants(sql, auth, key)
+        if STAGE in ("4.1", "4.2", "4.3", "4.4", "4.5"):
+            from check_storage import check_storage
+            check_storage(server, sql, auth, "Bearer " + token(key, sub="91"), request,
+                          require, await_sql, wait_ready, SERVER, tmp, env, origin, ranges=STAGE in ("4.2", "4.3", "4.4", "4.5"),
+                          resume=STAGE in ("4.3", "4.4", "4.5"), race=race, leases=STAGE in ("4.4", "4.5"),
+                          outage=STAGE=="4.5", baseline=BASELINE)
         if STAGE == "3.1":
             check_uploads(server, sql, auth, key)
         if STAGE == "3.2":
             check_complete(server, sql, auth, key)
+        if STAGE == "3.4":
+            from check_accounting import check_accounting
+            check_accounting(sql, auth, "Bearer " + token(key, sub="91"), request, require,
+                             await_sql, race, port, storage, server, wait_ready, SERVER, tmp, env)
         if STAGE == "3.3":
             from check_publish import check_publish
             check_publish(server, sql, auth, "Bearer " + token(key, sub="91"), request,
@@ -832,6 +859,16 @@ def check_api(server, key, other_key, sql):
 with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
     tmp = Path(directory)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "MCD_"))}
+    # 3.4a 在独立的 011 基线上验收，未完成的 012 绝不影响旧关。
+    if STAGE == "3.4a":
+        from check_quota import check_schema
+        try:
+            with postgres(tmp, env) as database:
+                check_schema(database, ROOT / "sql/012_quota_idempotency.sql")
+        except (AssertionError, sp.CalledProcessError) as error:
+            detail = str(error) if isinstance(error, AssertionError) else "请检查上方 PostgreSQL 报错"
+            sys.exit(f"3.4a · {detail}。编辑 sql/012_quota_idempotency.sql，提示 ./check 3.4a hint")
+        sys.exit(0)
     # 3.2a 只需要数据库，复用相同的启动和清理流程，无需生成令牌或打开 HTTP 端口。
     if STAGE == "3.2a":
         from check_verification import check_migration
@@ -847,11 +884,12 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         port = sock.getsockname()[1]
     env.update(MCD_PORT=str(port), MCD_PUBLIC_KEY=str(public))
     url = f"http://127.0.0.1:{port}"
-    if STAGE in ("3.1", "3.2", "3.3"):
+    if STAGE in ("3.1", "3.2", "3.3", "3.4"):
         storage = tmp / "objects"
         storage.mkdir()
         env["MCD_UPLOAD_DIR"] = str(storage)
-    with postgres(tmp, env) as database:
+    from check_storage import minio
+    with (minio(tmp,env) if STAGE in ("4.1", "4.2", "4.3", "4.4", "4.5") else contextlib.nullcontext()) as origin, postgres(tmp, env) as database:
         server = sp.Popen([SERVER], cwd=tmp, env=env)
         try:
             check_api(server, key, other_key, database)
