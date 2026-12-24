@@ -35,13 +35,23 @@ struct Transfer {
     }
     static size_t header(char* ptr, size_t size, size_t n, void* ctx) noexcept {
         std::string_view line(ptr, size*n);
-        constexpr std::string_view key = "x-amz-checksum-sha256:";
-        if (line.size() >= key.size() && !strncasecmp(ptr,key.data(),key.size())) {
-            line.remove_prefix(key.size());
-            while (!line.empty() && (line.front()==' ' || line.front()=='\t')) line.remove_prefix(1);
-            try { static_cast<Transfer*>(ctx)->reply.checksum = line.substr(0,line.find_first_of("\r\n")); }
-            catch (...) { return 0; }
+        auto& reply=static_cast<Transfer*>(ctx)->reply;
+        // 只保存当前响应头。跨过 100 Continue 时丢弃前一组字段。
+        if (line.starts_with("HTTP/")) {
+            reply.content_range.clear();
+            reply.checksum.clear();
         }
+        auto field = [&](std::string_view key, std::string& out) {
+            if (line.size()<key.size() || strncasecmp(ptr,key.data(),key.size())) return;
+            auto value=line.substr(key.size());
+            while (!value.empty() && (value.front()==' ' || value.front()=='\t')) value.remove_prefix(1);
+            if (!out.empty()) out="duplicate";
+            else out=value.substr(0,value.find_first_of("\r\n"));
+        };
+        try {
+            field("x-amz-checksum-sha256:",reply.checksum);
+            field("content-range:",reply.content_range);
+        } catch (...) { return 0; }
         return size*n;
     }
 };
@@ -101,7 +111,7 @@ public:
         curl_multi_cleanup(multi);
     }
     void submit(std::string method, std::int64_t tenant, const std::string& id,
-                std::string body, ObjectDone done) {
+                std::string body, ObjectDone done, std::string range = {}) {
         auto job = std::make_unique<Transfer>();
         auto* easy = job->easy;
         if (!easy || !valid_upload_id(id)) return done({});
@@ -131,6 +141,8 @@ public:
             job->headers = curl_slist_append(nullptr,"x-amz-checksum-mode: ENABLED");
             set(CURLOPT_NOBODY,1L);
         }
+        // libcurl 复制该字符串并加上 bytes=。从已授权计划生成，不转发客户端原文。
+        if (!range.empty()) set(CURLOPT_RANGE,range.c_str());
         set(CURLOPT_HTTPHEADER,job->headers);
         if (!ok || (method!="GET" && !job->headers)) return job->done({});
         {
@@ -152,8 +164,8 @@ void start_storage() {
         engine();
     }
 }
-void fetch_object(std::int64_t tenant, std::string id, ObjectDone done) {
-    engine().submit("GET",tenant,id,{},std::move(done));
+void fetch_object(std::int64_t tenant, std::string id, ObjectDone done, std::string range) {
+    engine().submit("GET",tenant,id,{},std::move(done),std::move(range));
 }
 void put_object(std::int64_t tenant, std::string id, std::string bytes, std::function<void(bool)> done) {
     // HEAD 返回的 SHA-256 是 Base64。没有可信摘要时只准登记待验，发布仍须远端重读。

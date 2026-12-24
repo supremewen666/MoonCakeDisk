@@ -426,11 +426,16 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
                 if (!tid || !fid) return reply(failure(k400BadRequest,"invalid_id"));
                 auto actor=req->attributes()->get<AuthIdentity>("identity").user_id;
                 auto connection=req->getConnectionPtr();
+                auto range=req->getHeader("range");
                 submit_database(*workers,reply,[=]() -> HttpResponsePtr {
-                    auto plan=resolve_download(*tid,actor,*fid);
+                    auto plan=resolve_download(*tid,actor,*fid,range);
                     if (!plan) return failure(k404NotFound,"not_found");
                     if (plan->parts.empty()) {
-                        auto empty=HttpResponse::newHttpResponse(k200OK,CT_APPLICATION_OCTET_STREAM);
+                        const bool outside=plan->selection.kind==download::Kind::Unsatisfiable;
+                        auto empty=HttpResponse::newHttpResponse(
+                            outside ? k416RequestedRangeNotSatisfiable : k200OK,CT_APPLICATION_OCTET_STREAM);
+                        empty->addHeader("Accept-Ranges","bytes");
+                        if (outside) empty->addHeader("Content-Range","bytes */"+std::to_string(plan->size));
                         empty->addHeader("Cache-Control","private, no-store");
                         empty->addHeader("X-Version-Id",plan->version);
                         return empty;

@@ -39,9 +39,18 @@ PartResult register_part(const UploadTarget& target, int number, std::int64_t by
 void maintain_quota(bool audit);
 
 #include "verification.hpp"
+#include "byte_range.hpp"
+struct ChunkRead {
+    std::string object;
+    std::uint64_t size;
+    std::string digest;
+    download::ByteRange slice; // 片内坐标，不能与 selection 的文件坐标混用
+};
 struct DownloadPlan {
     std::string version;
-    std::int64_t size;
-    std::vector<VerificationPart> parts;
+    std::uint64_t size;
+    download::Selection selection;
+    std::vector<ChunkRead> parts;
 };
-std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor, std::int64_t file);
+std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
+                                             std::int64_t file, std::string_view range);

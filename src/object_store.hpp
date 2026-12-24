@@ -10,11 +10,12 @@ struct ObjectReply {
     std::string bytes;
     std::int64_t length{-1};
     std::string checksum;
+    std::string content_range;
 };
 using ObjectDone = std::function<void(ObjectReply)>;
 bool remote_storage();
 void start_storage();
-void fetch_object(std::int64_t tenant, std::string id, ObjectDone done);
+void fetch_object(std::int64_t tenant, std::string id, ObjectDone done, std::string range = {});
 void put_object(std::int64_t tenant, std::string id, std::string bytes,
                 std::function<void(bool)> done);
 std::string digest_hex(std::string_view bytes);

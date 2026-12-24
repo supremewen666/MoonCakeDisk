@@ -5,4 +5,5 @@ inline constexpr char read[] = R"sql(@read_folder@)sql";
 inline constexpr char insert[] = R"sql(@create_child@)sql";
 inline constexpr char access[] = R"sql(@folder_access@)sql";
 inline constexpr char download_current[] = R"sql(@download_current@)sql";
+inline constexpr char download_parts[] = R"sql(@download_parts@)sql";
 }

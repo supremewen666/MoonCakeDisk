@@ -33,7 +33,8 @@ endif()
 find_package(PostgreSQL REQUIRED)
 # 直接复用第 1 关 SQL，修改 SQL 后自动重新生成头文件。
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    sql/003_read_folder.sql sql/004_create_child.sql sql/008_folder_access.sql sql/download_current.sql)
+    sql/003_read_folder.sql sql/004_create_child.sql sql/008_folder_access.sql sql/download_current.sql sql/download_parts.sql)
+file(READ sql/download_parts.sql download_parts)
 file(READ sql/download_current.sql download_current)
 file(READ sql/003_read_folder.sql read_folder)
 file(READ sql/004_create_child.sql create_child)
