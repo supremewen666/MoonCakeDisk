@@ -45,7 +45,7 @@ def token(key, **changes):
 
 @contextlib.contextmanager
 def postgres(tmp, env):
-    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2"):
+    if STAGE not in ("2.2", "2.3", "2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3"):
         yield None
         return
     pg = shutil.which("pg_config")
@@ -82,12 +82,12 @@ def postgres(tmp, env):
         sql.gate = gate
         for script in ["001_create_tenant_members.sql", "005_create_tenants.sql", "006_tenant_lifecycle.sql", "007_folders.sql"]:
             sql((ROOT / "sql" / script).read_text())
-        if STAGE in ("2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2a", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3"):
             sql((ROOT / "sql/009_uploads.sql").read_text())
-        if STAGE in ("2.4", "2.5", "3.1", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2"):
+        if STAGE in ("2.4", "2.5", "3.1", "3.2", "3.3", "3.4a", "3.4", "4.1", "4.2", "4.3"):
             sql((ROOT / "sql/010_upload_verification.sql").read_text())
             sql((ROOT / "sql/011_publish.sql").read_text())
-        if STAGE in ("3.1", "3.2", "3.3", "3.4", "4.1", "4.2"):
+        if STAGE in ("3.1", "3.2", "3.3", "3.4", "4.1", "4.2", "4.3"):
             # 仅测试库有默认 1 GiB，生产的套餐由部署侧配置。
             sql("ALTER DATABASE postgres SET mooncake.default_quota_bytes='1073741824'")
             for migration in ("012_quota_idempotency.sql","013_quota_accounting.sql"):
@@ -826,10 +826,11 @@ def check_api(server, key, other_key, sql):
     print("通过 2.1g · GET /api/v1/me 多身份")
     if sql:
         check_tenants(sql, auth, key)
-        if STAGE in ("4.1", "4.2"):
+        if STAGE in ("4.1", "4.2", "4.3"):
             from check_storage import check_storage
             check_storage(server, sql, auth, "Bearer " + token(key, sub="91"), request,
-                          require, await_sql, wait_ready, SERVER, tmp, env, origin, STAGE=="4.2")
+                          require, await_sql, wait_ready, SERVER, tmp, env, origin, ranges=STAGE in ("4.2","4.3"),
+                          resume=STAGE=="4.3", race=race)
         if STAGE == "3.1":
             check_uploads(server, sql, auth, key)
         if STAGE == "3.2":
@@ -881,7 +882,7 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         storage.mkdir()
         env["MCD_UPLOAD_DIR"] = str(storage)
     from check_storage import minio
-    with (minio(tmp,env) if STAGE in ("4.1", "4.2") else contextlib.nullcontext()) as origin, postgres(tmp, env) as database:
+    with (minio(tmp,env) if STAGE in ("4.1", "4.2", "4.3") else contextlib.nullcontext()) as origin, postgres(tmp, env) as database:
         server = sp.Popen([SERVER], cwd=tmp, env=env)
         try:
             check_api(server, key, other_key, database)
