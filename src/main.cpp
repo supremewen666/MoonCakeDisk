@@ -426,9 +426,25 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
                 if (!tid || !fid) return reply(failure(k400BadRequest,"invalid_id"));
                 auto actor=req->attributes()->get<AuthIdentity>("identity").user_id;
                 auto connection=req->getConnectionPtr();
+                // 在原始 query 上拆分后再解码，避免映射容器先吞掉重复键。
+                // 只有真正缺省才允许选择最新版。队列按值捕获 UUID，不借用请求缓冲区。
+                std::optional<std::string> version;
+                std::string_view query=req->query();
+                while (!query.empty()) {
+                    auto end=query.find('&');
+                    auto pair=query.substr(0,end);
+                    auto eq=pair.find('=');
+                    if (drogon::utils::urlDecode(pair.substr(0,eq))=="version_id") {
+                        if (version || eq==pair.npos) return reply(failure(k400BadRequest,"invalid_version"));
+                        version=drogon::utils::urlDecode(pair.substr(eq+1));
+                        if (!valid_upload_id(*version)) return reply(failure(k400BadRequest,"invalid_version"));
+                    }
+                    if (end==query.npos) break;
+                    query.remove_prefix(end+1);
+                }
                 auto range=req->getHeader("range");
                 submit_database(*workers,reply,[=]() -> HttpResponsePtr {
-                    auto plan=resolve_download(*tid,actor,*fid,range);
+                    auto plan=resolve_download(*tid,actor,*fid,range,version);
                     if (!plan) return failure(k404NotFound,"not_found");
                     if (plan->parts.empty()) {
                         const bool outside=plan->selection.kind==download::Kind::Unsatisfiable;

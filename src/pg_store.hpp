@@ -53,4 +53,5 @@ struct DownloadPlan {
     std::vector<ChunkRead> parts;
 };
 std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
-                                             std::int64_t file, std::string_view range);
+                                             std::int64_t file, std::string_view range,
+                                             const std::optional<std::string>& version);
