@@ -20,16 +20,91 @@ struct Stream : std::enable_shared_from_this<Stream> {
     size_t index{};
     size_t watermark{};
     std::chrono::steady_clock::time_point deadline;
-    ~Stream() { slots.release(); }
+    using Clock = std::chrono::steady_clock;
+    using Dispatch = std::function<bool(std::function<void()>)>;
+    Dispatch dispatch;
+    bool stopped=false;
+
+    ~Stream() {
+        // 断连、回源错误和正常完成共用清理。队列拥塞、进程退出时靠数据库 TTL 兜底。
+        if (dispatch) dispatch([t=tenant,v=plan.version,id=plan.lease.id] {
+            try { release_read(t,v,id); }
+            catch (...) { LOG_WARN << "read lease release deferred"; }
+        });
+        slots.release();
+    }
+
+    Clock::time_point cutoff() const {
+        // 留出 TTL 的 10% 作为调度和漂移余量。只有确认提交的续租才能移动此界限。
+        return plan.lease.start+plan.lease.ttl*9/10;
+    }
+    bool usable() {
+        if (stopped) return false;
+        if (Clock::now()<cutoff()) return true;
+        stop();
+        return false;
+    }
+    void stop() {
+        stopped=true;
+        if (auto conn=connection.lock()) conn->forceClose();
+    }
+    // 定时器不拥有下载。所有可变状态只在连接循环读写，数据库线程仅接收值副本。
+    // 独立截止定时器覆盖慢客户端、等待 MinIO 和卡在数据库队列中的续租。
+    void guard_deadline(Clock::time_point expected) {
+        auto conn=connection.lock();
+        // 上一轮的定时器不能打断已经续约的新一轮。若定时器因精度提前唤醒则补排。
+        if (!conn || expected!=cutoff() || !usable()) return;
+        auto delay=std::chrono::duration<double>(expected-Clock::now()).count();
+        conn->getLoop()->runAfter(std::max(0.001,delay),[weak=weak_from_this(),expected] {
+            if (auto self=weak.lock()) self->guard_deadline(expected);
+        });
+    }
+    void schedule() {
+        auto conn=connection.lock();
+        if (!conn || !usable()) return;
+        auto weak=weak_from_this();
+        guard_deadline(cutoff());
+        auto when=plan.lease.start+plan.lease.ttl/3;
+        conn->getLoop()->runAfter(std::max(0.001,std::chrono::duration<double>(when-Clock::now()).count()),
+            [weak]{ if (auto self=weak.lock()) self->renew(); });
+    }
+    void retry() {
+        if (auto conn=connection.lock())
+            conn->getLoop()->runAfter(0.25,[weak=weak_from_this()] {
+                if (auto self=weak.lock()) self->renew();
+            });
+    }
+    void renew() {
+        auto conn=connection.lock();
+        if (!conn || !conn->connected() || !usable()) return;
+        auto attempt=plan.lease;
+        attempt.start=Clock::now();
+        if (!dispatch([weak=weak_from_this(),loop=conn->getLoop(),t=tenant,v=plan.version,attempt] {
+            auto result=Renewal::Retry;
+            try { result=renew_read(t,v,attempt); }
+            catch (...) { LOG_WARN << "read lease renewal unconfirmed"; }
+            loop->queueInLoop([weak,result,start=attempt.start] {
+                auto self=weak.lock();
+                if (!self || !self->usable()) return;
+                if (result==Renewal::Lost) return self->stop();
+                if (result==Renewal::Retry) return self->retry();
+                self->plan.lease.start=start;
+                self->schedule();
+            });
+        })) retry();
+    }
 
     void next() {
         auto conn = connection.lock();
-        if (!conn || !conn->connected()) return;
-        if (index == plan.parts.size()) return stream->close();
+        if (!conn || !conn->connected() || !usable()) return;
         if (index && conn->bytesSent()<watermark) {
             if (std::chrono::steady_clock::now()>=deadline) return conn->forceClose();
             conn->getLoop()->runAfter(0.01,[self=shared_from_this()] { self->next(); });
             return;
+        }
+        if (index == plan.parts.size()) {
+            stopped=true;
+            return stream->close();
         }
         const auto& part=plan.parts[index];
         auto range=part.slice.length==part.size ? std::string{} : part.slice.inclusive();
@@ -52,7 +127,7 @@ struct Stream : std::enable_shared_from_this<Stream> {
     }
     void send(const std::string& data) {
         auto conn = connection.lock();
-        if (!conn || !conn->connected()) return;
+        if (!conn || !conn->connected() || !usable()) return;
         // 累计有效载荷下界。不能用源站完成时间推断客户端已消费数据。
         watermark = conn->bytesSent()+data.size();
         deadline = std::chrono::steady_clock::now()+std::chrono::seconds(60);
@@ -63,7 +138,7 @@ struct Stream : std::enable_shared_from_this<Stream> {
     }
     void received(ObjectReply r) {
         auto conn = connection.lock();
-        if (!conn || !conn->connected()) return;
+        if (!conn || !conn->connected() || !usable()) return;
         if (!r.status) {
             if (stream) return conn->forceClose();
             auto error = HttpResponse::newHttpResponse();

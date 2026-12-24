@@ -1004,12 +1004,28 @@ public:
         // UUID 只决定读哪份内容。两条路径共用上面的当前成员和 ACL 检查，
         // 必须先通过授权再解析 Range，避免用 416 泄露受限文件的大小。
         const char* directory=PQgetvalue(row.get(),0,0);
+        // 最新指针与替换事务互斥。等锁后再取新快照，不能拿旧指针回答最新版请求。
+        if (!version) execute("SELECT 1 FROM files WHERE tenant_id=$1 AND file_id=$2 FOR SHARE",
+                              {tenant_.c_str(),file.c_str()});
         auto rows = version
             ? execute(folder_sql::download_version,{tenant_.c_str(),file.c_str(),directory,version->c_str()})
             : execute(folder_sql::download_current,{tenant_.c_str(),file.c_str(),directory});
         if (version && !PQntuples(rows.get())) return {};
         if (PQntuples(rows.get())!=1) throw StorageFailure("invalid manifest count");
         auto field=[&](int col) { return PQgetvalue(rows.get(),0,col); };
+        // 4.4-01 先锁稳定存在的生命周期行，直到租约插入提交。GC 必须取同一行排他锁。
+        // 等锁之后再读主库时间。只有已授权且确属本文件的历史版本才能返回 410。
+        auto lock=execute("SELECT 1 FROM version_lifetime WHERE tenant_id=$1 AND version_id=$2 FOR SHARE",
+                          {tenant_.c_str(),field(0)});
+        if (!PQntuples(lock.get())) throw StorageFailure("missing lifetime");
+        auto live=execute("SELECT 1 FROM version_lifetime WHERE tenant_id=$1 AND version_id=$2 "
+                          "AND NOT released AND (retain_until IS NULL OR retain_until>read_clock())",
+                          {tenant_.c_str(),field(0)});
+        if (!PQntuples(live.get())) {
+            DownloadPlan expired{};
+            expired.gone=true;
+            return expired;
+        }
         auto size=std::stoull(field(1));
         auto selected=download::select_range(range,size);
         DownloadPlan plan{field(0),size,selected,{}};
@@ -1041,6 +1057,14 @@ public:
             local=0;
         }
         if (remaining) throw StorageFailure("manifest incomplete");
+        // 空文件、416 无对象 I/O，前面直接提交。以请求发出前的单调时间覆盖数据库往返。
+        plan.lease.start=std::chrono::steady_clock::now();
+        auto grant=execute("INSERT INTO read_leases(tenant_id,version_id,expires_at) "
+                           "VALUES($1,$2,read_clock()+lease_ms()*interval '1 ms') RETURNING lease_id,lease_ms()",
+                           {tenant_.c_str(),field(0)});
+        if (PQntuples(grant.get())!=1) throw StorageFailure("lease grant");
+        plan.lease.id=PQgetvalue(grant.get(),0,0);
+        plan.lease.ttl=std::chrono::milliseconds(std::stoi(PQgetvalue(grant.get(),0,1)));
         commit();
         return plan;
     }
@@ -1050,4 +1074,36 @@ std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t a
                                              std::int64_t file, std::string_view range,
                                              const std::optional<std::string>& version) {
     return DownloadWork({tenant,actor,{}}).resolve(std::to_string(file),range,version);
+}
+
+// 续租与准入共享版本锁。过期只阻止新流，原流必须持有仍然有效的同一个 UUID。
+// 释放和续租都不允许 INSERT，迟到的任务无法复活已经关闭的流。
+namespace {
+struct ReadTransaction final : PgWork {
+    using PgWork::execute;
+};
+}
+Renewal renew_read(std::int64_t tenant, const std::string& version, const ReadLease& lease) {
+    ReadTransaction tx;
+    const auto t=std::to_string(tenant);
+    auto life=tx.execute("SELECT 1 FROM version_lifetime WHERE tenant_id=$1 AND version_id=$2 "
+                         "AND NOT released FOR SHARE",{t.c_str(),version.c_str()});
+    if (!PQntuples(life.get())) return Renewal::Lost;
+    auto row=tx.execute("SELECT 1 FROM read_leases WHERE tenant_id=$1 AND version_id=$2 AND lease_id=$3 "
+                        "FOR UPDATE",{t.c_str(),version.c_str(),lease.id.c_str()});
+    if (!PQntuples(row.get())) return Renewal::Lost;
+    auto result=tx.execute("UPDATE read_leases SET expires_at=read_clock()+$4::int*interval '1 ms' "
+                           "WHERE tenant_id=$1 AND version_id=$2 AND lease_id=$3 "
+                           "AND expires_at>read_clock() RETURNING 1",
+                           {t.c_str(),version.c_str(),lease.id.c_str(),std::to_string(lease.ttl.count()).c_str()});
+    if (!PQntuples(result.get())) return Renewal::Lost;
+    tx.commit();
+    return Renewal::Extended;
+}
+
+void release_read(std::int64_t tenant, const std::string& version, const std::string& id) {
+    ReadTransaction tx;
+    tx.execute("DELETE FROM read_leases WHERE tenant_id=$1 AND version_id=$2 AND lease_id=$3",
+               {std::to_string(tenant).c_str(),version.c_str(),id.c_str()});
+    tx.commit();
 }
