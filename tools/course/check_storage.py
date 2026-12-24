@@ -72,6 +72,10 @@ def minio(tmp, env):
                             payload = bytes([payload[0]^1])+payload[1:]
                         if self.command=="GET":
                             relay.reads.append((self.headers.get("Range"),resp.status,len(payload)))
+                            if len(relay.reads)==getattr(relay,"block_read",None):
+                                relay.blocked.set()
+                                if not relay.resume_get.wait(5):
+                                    raise RuntimeError("4.3 第三片未放行")
                         self.send_response(200 if relay.mode=="ignored" else resp.status)
                         if resp.getheader("Content-Range"):
                             value = resp.getheader("Content-Range")
@@ -101,7 +105,7 @@ def minio(tmp, env):
                 process.kill()
 
 
-def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False):
+def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False, resume=False, race=None):
     root = "/api/v1/tenants/1"
     folder = request(root+"/folders/root/children",201,auth,{"name":"remote"})["id"]
     port = int(env["MCD_PORT"])
@@ -163,6 +167,14 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
     query = (Path(__file__).resolve().parents[2]/"sql/download_current.sql").read_text()
     part_query = (Path(__file__).resolve().parents[2]/"sql/download_parts.sql").read_text()
     manifest = sql(f"SELECT manifest_id FROM file_versions WHERE version_id='{current}' AND tenant_id=1")
+    # 与生产代码嵌入同一份 SQL。用已被替换的版本观察主键定位，不硬编码优化器选型。
+    history_plan = ""
+    if resume:
+        history = (Path(__file__).resolve().parents[2]/"sql/download_version.sql").read_text()
+        previous = sql(f"SELECT version_id FROM file_versions WHERE tenant_id=1 AND file_id={file} AND version_number=6")
+        history_plan = f"""PREPARE history(bigint,bigint,bigint,uuid) AS {history};
+            SELECT '4.3 EXPLAIN history';
+            EXPLAIN (ANALYZE, BUFFERS) EXECUTE history(1,{file},{folder},'{previous}');"""
     print(sql(f"""BEGIN;
         INSERT INTO files(tenant_id,folder_id,filename,current_version_id)
             SELECT 88,1,i::text,gen_random_uuid() FROM generate_series(1,10000) i;
@@ -176,6 +188,7 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
         EXPLAIN (ANALYZE, BUFFERS) EXECUTE download(1,{file},{folder});
         PREPARE parts(bigint,uuid,int,int) AS {part_query};
         EXPLAIN (ANALYZE, BUFFERS) EXECUTE parts(1,'{manifest}',1,2);
+        {history_plan}
         ROLLBACK;"""))
     content = root+f"/files/{file}/content"
     start = len(origin.events)
@@ -252,6 +265,10 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
             wait_ready(second)
             read(file,v7,current)
             print(f"通过 0.1 API {server.pid} 提交前退出，新进程 {second.pid} 从 MinIO 读回 v7，耗时 {time.monotonic()-start:.3f}s")
+            if resume:
+                from check_resume import interrupt_v7
+                reconnect = interrupt_v7(port,content,root+f"/folders/{folder}/acl/91",auth,stranger,
+                                          request,require,origin,tmp,v7,current,small["version_id"],sql,race)
             # 让数据库快照证明提交完成，客户端不读取 HTTP 响应。按首次快照验证重放。
             payload = json.dumps(params).encode()
             start = time.monotonic()
@@ -274,5 +291,7 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
                 sample_path = upload(sample,name="offset.bin",chunk=8)
                 item = request(sample_path+"/publish",201,auth,dict(base_version_id=None))["data"]
                 check_offsets(port,root+f"/files/{item['file_id']}/content",sample,auth,origin,require)
+            if resume:
+                reconnect()
         finally:
             second.terminate()

@@ -993,15 +993,22 @@ namespace {
 class DownloadWork final : public PgFolderWork {
 public:
     using PgFolderWork::PgFolderWork;
-    std::optional<DownloadPlan> resolve(std::string file, std::string_view range) {
+    std::optional<DownloadPlan> resolve(std::string file, std::string_view range,
+                                        const std::optional<std::string>& version) {
         if (!lock_actor()) return {};
         auto row = execute("SELECT folder_id FROM files WHERE tenant_id=$1 AND file_id=$2",
                            {tenant_.c_str(),file.c_str()});
         if (!PQntuples(row.get())) return {};
         auto folder = std::stoll(PQgetvalue(row.get(),0,0));
         if (!lock_folder(folder,false) || check_access(folder,false)) return {};
-        auto rows = execute(folder_sql::download_current,{tenant_.c_str(),file.c_str(),PQgetvalue(row.get(),0,0)});
-        if (!PQntuples(rows.get())) throw StorageFailure("missing manifest");
+        // UUID 只决定读哪份内容。两条路径共用上面的当前成员和 ACL 检查，
+        // 必须先通过授权再解析 Range，避免用 416 泄露受限文件的大小。
+        const char* directory=PQgetvalue(row.get(),0,0);
+        auto rows = version
+            ? execute(folder_sql::download_version,{tenant_.c_str(),file.c_str(),directory,version->c_str()})
+            : execute(folder_sql::download_current,{tenant_.c_str(),file.c_str(),directory});
+        if (version && !PQntuples(rows.get())) return {};
+        if (PQntuples(rows.get())!=1) throw StorageFailure("invalid manifest count");
         auto field=[&](int col) { return PQgetvalue(rows.get(),0,col); };
         auto size=std::stoull(field(1));
         auto selected=download::select_range(range,size);
@@ -1040,6 +1047,7 @@ public:
 };
 }
 std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
-                                             std::int64_t file, std::string_view range) {
-    return DownloadWork({tenant,actor,{}}).resolve(std::to_string(file),range);
+                                             std::int64_t file, std::string_view range,
+                                             const std::optional<std::string>& version) {
+    return DownloadWork({tenant,actor,{}}).resolve(std::to_string(file),range,version);
 }

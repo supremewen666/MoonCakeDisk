@@ -2,6 +2,15 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    4.3)
+        case "${2:-}" in
+            hint) echo '提示 1：当前文件决定权限，历史版本决定字节。检查 sql/download_version.sql 是否混淆了两者。'; exit 0 ;;
+            hint2) echo '提示 2：沿用 download_current.sql 的投影，按租户、文件和目录约束归属，用 $4 选择版本，再按租户和清单 ID 取清单。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.3 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.3 ;;
     4.2)
         case "${2:-}" in
             hint) echo '提示 1：先把 HTTP 闭区间转换为文件偏移和长度，再映射到片内坐标。'; exit 0 ;;
