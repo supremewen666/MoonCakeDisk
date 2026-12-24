@@ -1,3 +1,4 @@
+#include "object_store.hpp"
 #include "upload.hpp"
 #include "pg_store.hpp"
 
@@ -11,7 +12,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-namespace {
 std::string digest_hex(std::string_view bytes) {
     unsigned char digest[SHA256_DIGEST_LENGTH];
     if (!SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest))
@@ -26,6 +26,7 @@ std::string digest_hex(std::string_view bytes) {
     return result;
 }
 
+namespace {
 struct DiskFull {};
 [[noreturn]] void fail_io(const char* operation) {
     if (errno==ENOSPC || errno==EDQUOT) throw DiskFull{};

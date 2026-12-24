@@ -37,3 +37,11 @@ PartResult register_part(const UploadTarget& target, int number, std::int64_t by
                          const std::string& digest, const std::string& object_id, const std::string& token);
 
 void maintain_quota(bool audit);
+
+#include "verification.hpp"
+struct DownloadPlan {
+    std::string version;
+    std::int64_t size;
+    std::vector<VerificationPart> parts;
+};
+std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor, std::int64_t file);

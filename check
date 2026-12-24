@@ -2,6 +2,15 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    4.1)
+        case "${2:-}" in
+            hint) echo '提示 1：先定位上传、校验与下载各自读取的存储。'; exit 0 ;;
+            hint2) echo '提示 2：检查 src/object_store.cpp 的租户键和 HEAD，再核对 src/download.hpp 的固定清单与流控。'; exit 0 ;;
+            fast) cmake --build --preset dev --target mooncakedisk ;;
+            "") ./check 3.4 ;;
+            *) echo '用法 ./check 4.1 [fast|hint|hint2]' >&2; exit 2 ;;
+        esac
+        exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.1 ;;
     3.4)
         case "${2:-}" in
             hint) echo '提示 1：把同键重复和不同键重复分开。检查发布前后的总占用。'; exit 0 ;;

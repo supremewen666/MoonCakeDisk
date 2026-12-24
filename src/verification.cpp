@@ -1,3 +1,5 @@
+#include "object_store.hpp"
+#include <future>
 #include "verification.hpp"
 #include <trantor/utils/Logger.h>
 #include <openssl/evp.h>
@@ -55,6 +57,20 @@ Verdict verify(const VerificationJob& job, std::stop_token stop) {
     for (const auto& part : job.parts) {
         if (part.number != number++ || part.size != std::min(job.layout.part_bytes, job.layout.bytes-total))
             return Verdict::Corrupt;
+        if (remote_storage()) {
+            // 专用校验线程一次只持有一个分片，等待时没有数据库连接。
+            // 404 证明对象缺失，网络错误只能退避重试，不能误报内容损坏。
+            auto result = std::make_shared<std::promise<ObjectReply>>();
+            auto future = result->get_future();
+            fetch_object(job.target.tenant,part.object,[result](ObjectReply r){ result->set_value(std::move(r)); });
+            auto r = future.get();
+            if (r.status==404) return Verdict::Corrupt;
+            if (r.status!=200) return Verdict::Retry;
+            if (r.bytes.size()!=part.size || digest_hex(r.bytes)!=part.digest) return Verdict::Corrupt;
+            file.update(r.bytes.data(),r.bytes.size());
+            total += part.size;
+            continue;
+        }
         ObjectReader object(part.object);
         if (object.fd < 0) return errno == ENOENT || errno == ELOOP ? Verdict::Corrupt : Verdict::Retry;
         struct stat info{};

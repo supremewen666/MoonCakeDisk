@@ -986,3 +986,37 @@ void maintain_quota(bool audit) {
     PgQuotaMaintenance{}.uploads();
     if (audit) PgQuotaMaintenance{}.audit();
 }
+
+// 控制面只返回自有值。先验证当前成员与目录，再用目录和租户约束重查文件，
+// 单条查询固定发布指针与清单快照。全程不把连接、锁或 PGresult 交给网络回调。
+namespace {
+class DownloadWork final : public PgFolderWork {
+public:
+    using PgFolderWork::PgFolderWork;
+    std::optional<DownloadPlan> resolve(std::string file) {
+        if (!lock_actor()) return {};
+        auto row = execute("SELECT folder_id FROM files WHERE tenant_id=$1 AND file_id=$2",
+                           {tenant_.c_str(),file.c_str()});
+        if (!PQntuples(row.get())) return {};
+        auto folder = std::stoll(PQgetvalue(row.get(),0,0));
+        if (!lock_folder(folder,false) || check_access(folder,false)) return {};
+        auto rows = execute(folder_sql::download_current,{tenant_.c_str(),file.c_str(),PQgetvalue(row.get(),0,0)});
+        if (!PQntuples(rows.get())) throw StorageFailure("missing manifest");
+        DownloadPlan plan{PQgetvalue(rows.get(),0,0),std::stoll(PQgetvalue(rows.get(),0,1)),{}};
+        auto remaining = plan.size;
+        for (int i=0; i<PQntuples(rows.get()); ++i) {
+            if (PQgetisnull(rows.get(),i,2) && !plan.size) continue;
+            auto size = std::stoll(PQgetvalue(rows.get(),i,3));
+            if (size<=0 || size>max_part_bytes || size>remaining) throw StorageFailure("manifest size");
+            remaining -= size;
+            plan.parts.push_back({i,size,PQgetvalue(rows.get(),i,2),PQgetvalue(rows.get(),i,4)});
+        }
+        if (remaining) throw StorageFailure("manifest incomplete");
+        commit();
+        return plan;
+    }
+};
+}
+std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor, std::int64_t file) {
+    return DownloadWork({tenant,actor,{}}).resolve(std::to_string(file));
+}
