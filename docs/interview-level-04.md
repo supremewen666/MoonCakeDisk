@@ -67,3 +67,24 @@ stateDiagram-v2
 在同一代理拓扑下，1 GiB 冷读仍经过 API 接收和发送各约 1 GiB 有效载荷。Go 的网络轮询器能让等待网络的 goroutine 让出执行资源。C++ 利用事件循环也能复用线程。后续如做 Go 数据面实验，固定文件布局、并发和请求轨迹，分别记录 CPU、内存、尾延迟与收发字节。预签名直连另做拓扑对照，计入客户端组装与续签成本。
 
 参考 [Go 网络轮询器](https://go.dev/src/runtime/netpoll.go)、[libcurl Multi](https://curl.se/libcurl/c/libcurl-multi.html)、[S3 HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)。
+
+## 6. 4.2 为什么用商定位分片，用余数定位字节？
+
+分片像固定大小的页，地址由片号与片内偏移组成。这里的物理对象标识要从版本清单查找，分片大小也不保证是 2 的幂。直接用整除和取模即可。
+
+```text
+文件偏移       0       8       16      24 26
+               |-------|-------|-------|--|
+逻辑 [6,21)          ██ ████████ █████
+片内请求            6–7   全片    0–4
+```
+
+**为什么只减去实际读取长度？** 第一片只有 2 B 可用，剩余长度从 15 变成 13。第二片取 8 B，剩余 5 B。第三片取 5 B 后结束。直接减去标准片长会错误地跳过字节，且无符号数可能回绕。
+
+**为什么不用 end / stride 求末片？** 右端点 end 不属于半开区间。例如 [0,8) 的最后一个字节是 7。空区间必须先返回，防止 end − 1 下溢。
+
+**校验怎么取舍？** 命中整片时保留摘要校验。命中局部时按对象内的坐标验证源站 Content-Range，给客户端的 Content-Range 则描述整个文件的坐标。即使二者长度相同也不能直接透传。例子中首片源站返回 bytes 6-7/8，客户端收到 bytes 6-20/26。
+
+**异步传输一定需要 chunked 吗？** 4.2 的响应长度可以在回源前确定。Drogon 1.9.14 的 ResponseStream 会额外编码块长与结束帧，所以 [下载流](../src/download.hpp) 以定长头配合 Trantor 原始异步流，测试复用同一连接来检查帧边界。
+
+详见 [4.2 SPEC](design/stage_4.2.md) 和 [单区间验收](../tools/course/check_range.py)。
