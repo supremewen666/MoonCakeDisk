@@ -2,6 +2,8 @@
 #include "object_store.hpp"
 #include "pg_store.hpp"
 #include <drogon/drogon.h>
+#include <atomic>
+#include <random>
 #include <semaphore>
 
 namespace download {
@@ -23,7 +25,8 @@ struct Stream : std::enable_shared_from_this<Stream> {
     using Clock = std::chrono::steady_clock;
     using Dispatch = std::function<bool(std::function<void()>)>;
     Dispatch dispatch;
-    bool stopped=false;
+    std::atomic_bool stopped{false}; // 仅停止标志允许 Multi 线程跨线程读取
+    unsigned retries{};
 
     ~Stream() {
         // 断连、回源错误和正常完成共用清理。队列拥塞、进程退出时靠数据库 TTL 兜底。
@@ -123,7 +126,12 @@ struct Stream : std::enable_shared_from_this<Stream> {
                     self->received(std::move(r));
                 });
             }
-        },std::move(range));
+        },std::move(range),[weak=weak_from_this()] {
+            auto self=weak.lock();
+            if (!self || self->stopped.load()) return true;
+            auto conn=self->connection.lock();
+            return !conn || !conn->connected();
+        });
     }
     void send(const std::string& data) {
         auto conn = connection.lock();
@@ -139,6 +147,17 @@ struct Stream : std::enable_shared_from_this<Stream> {
     void received(ObjectReply r) {
         auto conn = connection.lock();
         if (!conn || !conn->connected() || !usable()) return;
+        // 同一片在校验通过之前没有向下游写入任何字节，可以安全重取相同范围。
+        // 退避不占用 Multi 线程。定时器持有流但不持有失败响应体，唤醒后 next()
+        // 再检查连接和租约。无论失败多少次都只占一个下载名额。
+        if (r.retryable && retries<2) {
+            thread_local std::mt19937 random(std::random_device{}());
+            const int base=50 << retries++;
+            const auto ms=std::uniform_int_distribution<int>(base,2*base)(random);
+            conn->getLoop()->runAfter(ms/1000.0,[self=shared_from_this()] { self->next(); });
+            return;
+        }
+        retries=0;
         if (!r.status) {
             if (stream) return conn->forceClose();
             auto error = HttpResponse::newHttpResponse();
