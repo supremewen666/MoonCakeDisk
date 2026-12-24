@@ -1,28 +1,48 @@
 # MoonCakeDisk
 
-A high-performance, high-availability and high-concurrency netdisk for distributed cloud storage, targeted at AI sandbox storage.
+MoonCakeDisk 是面向 AI 沙箱的多租户文件存储服务。多个沙箱共享工作目录时，服务需要隔离租户、控制访问权限，并保证文件更新不会打断正在进行的下载。
 
-MoonCakeDisk 面向 AI 沙箱的分布式云存储场景。多个沙箱同时访问同一个工作目录时，服务需要隔离不同租户的数据，并在并发创建、删除和请求重试时保持目录结构一致。
+**第一阶段已通过单机验收。** 当前可用 C++23、Drogon、PostgreSQL 和 MinIO 完成分片上传、校验、版本发布和断点续传。第二阶段从 Redis 元数据缓存开始，先测单实例性能，再验证多实例故障恢复。
 
-**当前实现**覆盖 C++23、Drogon 和 PostgreSQL 构建的多租户元数据服务。高性能、高可用和高并发是设计目标，目前已验证单实例下的事务与双连接竞争。已支持单实例分片上传与断点恢复。跨节点续传、共享块缓存和带宽隔离仍在规划中。
+[架构与路线图](ARCHITECTURE.md) · [故障与恢复契约](AVAILABILITY.md) · [单机性能基线](docs/design/phase-1-baseline.md) · [MIT License](LICENSE)
 
-## 已实现的能力
+## 一次文件更新，两个下载者
 
-- **分片上传**　独立会话支持乱序补片，重传核对服务端摘要。[架构图与面试手册](docs/interview-level-03.md)
-- **身份与租户隔离**　通过 RS256 验证访问令牌，在数据库中检查企业成员身份与角色。
-- **目录权限**　沿祖先链计算 ACL，支持同名目录复用和空目录删除。
-- **并发一致性**　创建子目录与删除父目录锁定同一行。创建先提交时删除返回 409，删除先提交时创建返回 404。
-- **故障恢复**　事务失败时回滚目录与权限变更，企业解散后分批清理元数据。
+沙箱 A 正在下载 v7，发布者此时提交 v8。沙箱 B 随后请求最新版，应立即读到 v8。A 如果断线，可以在权限和保留期允许的情况下，带上 v7 的版本 ID 和已保存的字节偏移继续下载。两次响应拼出的文件必须与原始 v7 的 SHA-256 一致。
 
-[架构与路线图](ARCHITECTURE.md) · [版本发布与续传设计](AVAILABILITY.md) · [MIT License](LICENSE)
+当前已验证这条单机路径。后续要让 A 换到另一台 API 实例后也能续传，并在共享缓存停机或其他租户占用大量带宽时，仍能按约定的时限完成下载。
+
+## 已完成的能力
+
+| 能力 | 已验证的行为 |
+|---|---|
+| [租户与目录](docs/interview-level-02.md) | RS256 验证身份，按成员角色和祖先目录 ACL 鉴权。并发创建子目录和删除父目录时，通过行锁避免孤儿目录 |
+| [上传与校验](docs/interview-level-03.md) | 支持乱序上传、查询缺片和重复传片。服务端按逻辑顺序异步校验整文件，验证通过后生成候选清单 |
+| [原子发布](docs/design/stage_3.3.md) | 同一基准版本的两个并发更新只有一个成功，另一方收到 409。提交前进程退出，旧版本仍可读 |
+| [幂等与配额](docs/design/stage_3.4.md) | 分片写入预留容量，发布时结算。提交后丢失响应，使用同一幂等键重试可取回原结果，版本和配额只计一次 |
+| [下载与保留](docs/interview-level-04.md) | 从 MinIO 读取持久分片，支持全量、跨片单区间和固定版本续传。新请求复核当前权限，读取租约保护进行中的下载 |
+| [源站故障恢复](docs/design/stage_4.5.md) | 限制分片重试并对故障端点熔断。响应头发出前失败返回 503，发出后中断连接。客户端识别短读，恢复后续传并校验整文件 |
+
+## 后续目标
+
+| 阶段 | 计划交付 | 如何验证 |
+|---|---|---|
+| 第二阶段 · 高并发后端（5–11） | Redis 与进程内缓存、双 API、Nginx、HTTPS 与 CDN、Kafka Outbox、后台任务与回收 | 比较缓存前后的查库次数与 P99，验证旧缓存不会遮住新版、跨节点重试不重复扣费、消费者故障后可接管 |
+| 第三阶段 · 传输与共享缓存（12–17） | 异步传输、背压、本地块缓存、MiniMooncake 跨进程共享块缓存、多租户调度 | 跨实例热读减少回源字节，缓存中断后仍读对版本，热点租户不能让其他租户长期停顿 |
+| 第四阶段 · 系统验收（18–21） | 在混合负载下验证容量、依赖切换和带载恢复 | 云端稳态目标为每秒成功完成超过 100,000 个外部混合业务请求，同时满足下载完成率、首字节 P99、吞吐和恢复时间要求 |
+
+**当前性能证据**来自 Apple M2 单机 Debug 构建，4 个闭环客户端，每组测量 5 秒。读取最新版首字节为 774.68 QPS，固定版本全量下载为 83.90 MiB/s。两组负载不同，均为单次观测。云端混合 QPS 目标尚未验证。详见[实验条件与局限](docs/design/phase-1-baseline.md)和[原始数据](docs/phase-1-baseline.json)。
 
 ## 快速验证
 
-安装下方开发依赖及 Node.js、npm 后，在仓库根目录运行完整回归。脚本会启动临时 PostgreSQL 和本地 HTTP 服务，验证 SQL、认证、租户权限、并发写入与回滚。
+安装下方构建依赖及 Node.js、npm、PostgreSQL、MinIO 和支持 `--aws-sigv4` 的 curl。确保 `pg_config` 可用，MinIO 可放在 PATH 或 `build/dev/bin/minio`，也可设置 `MINIO_BIN`。在仓库根目录运行以下命令，验收脚本会启动隔离的临时数据库、HTTP 服务和 MinIO。
 
 ```sh
-./check 3.1
+cmake --preset dev
+./check 4.5
 ```
+
+仅复测第 4 关可运行 `./check 4.5 fast`。复现单机性能基线时，确保 PostgreSQL 提供 `pg_stat_statements`，单独运行 `./check 4.5 baseline`。
 
 用 Node.js 和 npm 复验第 1 关，首次运行自动安装锁定版本的 PGlite。数据只在本次检查期间保留。
 
@@ -36,7 +56,7 @@ MoonCakeDisk 面向 AI 沙箱的分布式云存储场景。多个沙箱同时访
 
 ## 本地开发
 
-构建需要支持 C++23 的编译器、CMake 3.21+、Make、OpenSSL、Drogon、libpq 和 Python 3.9+。HTTP 验收调用 openssl 命令，2.2 还需 PostgreSQL 的 pg_config、initdb、pg_ctl 和 psql。macOS 可用 `brew install drogon postgresql@17` 安装。测试使用随机回环端口和临时目录中的独立数据库，不需要启动系统数据库服务。首次配置会下载并校验 jwt-cpp v0.7.3。运行 `./check 2.1c` 复验凭证提取、验证器接口和库的签名往返。配置、构建、运行启动测试：
+构建需要支持 C++23 的编译器、CMake 3.21+、Make、OpenSSL、Drogon、libcurl 7.75+、libpq 和 Python 3.9+。HTTP 验收调用 openssl 命令，2.2 还需 PostgreSQL 的 pg_config、initdb、pg_ctl 和 psql。macOS 可用 `brew install drogon postgresql@17` 安装。测试使用随机回环端口和临时目录中的独立数据库，不需要启动系统数据库服务。首次配置会下载并校验 jwt-cpp v0.7.3。运行 `./check 2.1c` 复验凭证提取、验证器接口和库的签名往返。配置、构建、运行启动测试：
 
 ```sh
 cmake --preset dev
@@ -63,7 +83,7 @@ MCD_PUBLIC_KEY=/path/to/public.pem MCD_PORT=8080 ./build/dev/mooncakedisk
 | GET /api/v1/me | 无请求体 | 200 和 user_id |
 | POST /api/v1/tenants | application/json，仅含 `{"name":"月饼团队"}` | 201 和 tenant_id、name、role |
 
-名称允许重名，长度 1 到 100 个 Unicode 码点，拒绝全 ASCII 空格和 ASCII 控制字符。拒绝额外字段。请求体最多 8192 字节。队列满或数据库不可用返回 503。当前没有持久化幂等键，提交结果未知或响应丢失时不要自动重发创建请求。
+名称允许重名，长度 1 到 100 个 Unicode 码点，拒绝全 ASCII 空格和 ASCII 控制字符。拒绝额外字段。请求体最多 8192 字节。队列满或数据库不可用返回 503。创建企业接口尚未支持持久化幂等键，提交结果未知或响应丢失时不要自动重发创建请求。
 
 ## 成员管理与企业解散
 
@@ -87,11 +107,11 @@ MCD_PUBLIC_KEY=/path/to/public.pem MCD_PORT=8080 ./build/dev/mooncakedisk
 
 ## 删除目录
 
-`DELETE /api/v1/tenants/{tenant_id}/folders/{folder_id}` 的操作者来自 JWT。当前 ACL 要求目标与祖先均可写，创建者没有特权。未认证 401，缺失、跨租户、隐藏或重复删除 404，只读或根目录 403，非空 409，成功 204 无正文。目录与 ACL 同事务删除，存储故障返回 503。仅支持空目录，后续引入文件时须扩展判空与统一锁协议。
+`DELETE /api/v1/tenants/{tenant_id}/folders/{folder_id}` 的操作者来自 JWT。当前 ACL 要求目标与祖先均可写，创建者没有特权。未认证 401，缺失、跨租户、隐藏或重复删除 404，只读或根目录 403，非空 409，成功 204 无正文。目录与 ACL 同事务删除，存储故障返回 503。仅支持删除空目录，存在子目录或已发布文件时返回 409。
 
-## 3.1 分片上传
+## 文件上传、发布与下载
 
-在已应用 007 的开发库执行 `psql -v ON_ERROR_STOP=1 -f sql/009_uploads.sql`。创建服务进程独占的可写目录，将其绝对路径设为环境变量 `MCD_UPLOAD_DIR`。本机测试存储按 UUID 保存对象，重启时使用相同目录和数据库。自动验收会自行创建临时目录。
+手动运行完整服务时，在已应用 007 的全新开发库中按编号依次执行 009 至 014 的 [SQL 迁移](sql/)。使用已创建的 MinIO 存储桶，启动前设置 `MCD_S3_ENDPOINT`、`MCD_S3_BUCKET`、`MCD_S3_REGION`、`MCD_S3_ACCESS_KEY` 和 `MCD_S3_SECRET_KEY`。旧版本地上传模式使用 `MCD_UPLOAD_DIR`，不能与 S3 模式同时启用。下载路由仅在 S3 模式下注册。
 
 路径前缀为 `/api/v1/tenants/{tenant_id}/uploads/{upload_id}`，上传 UUID 由客户端生成并跨重试复用。所有调用需要 Bearer 身份。
 
@@ -100,5 +120,13 @@ MCD_PUBLIC_KEY=/path/to/public.pem MCD_PORT=8080 ./build/dev/mooncakedisk
 | PUT 会话 | JSON 仅含 folder_id、filename、file_size_bytes、part_size_bytes。首次 201，重放 200，同 ID 异参 409 |
 | PUT 会话下的 `/parts/{part_number}` | application/octet-stream 原始字节，编号从 0 开始。首次 201，同内容 200，异内容 409 |
 | GET 会话 | 200 返回 data 中的 missing_parts、received_parts、received_bytes、total_parts 和状态。received 表示分片收齐 |
+| POST 会话下的 `/complete` | 提交 `file_sha256`，查询会话等待校验通过 |
+| POST 会话下的 `/publish` | 首次发布传 `{"base_version_id":null}`，更新传基准版本 UUID。建议首次请求设置 `Idempotency-Key`，重试复用同一键 |
 
 标准片长为 1 字节至 5 MiB，最多 65536 片。空文件为零片。会话仅上传者可见，仍须满足现有目录 ACL。新片首次入库刷新 24 小时空闲期，创建满 168 小时到期，过期返回 410。删除目录使原会话失效。失效数据和崩溃遗留对象的后台回收安排在第 11 关。
+
+### 下载与续传
+
+`GET /api/v1/tenants/{tenant_id}/files/{file_id}/content` 默认从 PostgreSQL 主库解析最新版。客户端保存响应的 `X-Version-Id`。例如已落盘 131072 字节，重试时在原路径追加 `?version_id={保存的版本 UUID}`，并发送 `Range: bytes=131072-`。
+
+确认返回 206、版本一致且 `Content-Range` 起点为 131072 后再追加数据。收到 200 时不能直接拼接。已授权的历史版本过期后返回 410，此时应从零开始下载最新版。详见[单区间契约](docs/design/stage_4.2.md)、[续传契约](docs/design/stage_4.3.md)和[读取租约](docs/design/stage_4.4.md)。
