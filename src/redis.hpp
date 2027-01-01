@@ -13,6 +13,7 @@ struct Reply {
 struct Config {
     int port, ttl_ms, timeout_ms;
     bool negative, merge, whole;
+    int local_entries, local_bytes, local_ttl_ms;
 };
 const Config& config();
 std::string scoped(long long tenant, const std::string& suffix);

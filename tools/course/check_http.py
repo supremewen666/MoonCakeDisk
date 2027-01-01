@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = Path(sys.argv[1]).resolve()
 STAGE = sys.argv[2]
 BASELINE = STAGE=="4.5" and sys.argv[3:]==["baseline"]
-CACHE = sys.argv[3] if len(sys.argv)>3 and sys.argv[3].startswith("5.") else None
+CACHE = sys.argv[3] if len(sys.argv)>3 and sys.argv[3].startswith(("5.","6.")) else None
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -895,10 +895,16 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         with (isolated(tmp) if CACHE else contextlib.nullcontext()) as cache:
             if CACHE:
                 env.update(MCD_REDIS_PORT=cache.port, MCD_REDIS_NEGATIVE="1")
+                if CACHE.startswith("6."):
+                    env.update(MCD_REDIS_NEGATIVE="0", MCD_L1_ENTRIES="1024", MCD_L1_TTL_MS="800")
                 if sys.argv[-1]=="baseline":
                     env["MCD_REDIS_NEGATIVE"]="0"
                     cache.mode=os.getenv("STAGE5_MODE","merged")
-                    require(cache.mode in ("off","redis","merged","whole"),"未知对照配置")
+                    if CACHE.startswith("6."):
+                        env["MCD_L1_TTL_MS"]="5000"
+                        cache.mode="l1"
+                    else:
+                        require(cache.mode in ("off","redis","merged","whole"),"未知 Stage 5 对照配置")
                     if cache.mode=="off":
                         env.pop("MCD_REDIS_PORT")
                     env["MCD_REDIS_MERGE"]="0" if cache.mode=="redis" else "1"

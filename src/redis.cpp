@@ -142,7 +142,11 @@ const Config& config() {
     static Config cfg{setting("MCD_REDIS_PORT",0,0,65535),setting("MCD_REDIS_TTL_MS",60000,100,3600000),
                       setting("MCD_REDIS_TIMEOUT_MS",25,1,100),
                       setting("MCD_REDIS_NEGATIVE",0,0,1)!=0,setting("MCD_REDIS_MERGE",1,0,1)!=0,
-                      setting("MCD_REDIS_WHOLE",0,0,1)!=0};
+                      setting("MCD_REDIS_WHOLE",0,0,1)!=0,
+                      setting("MCD_L1_ENTRIES",0,0,65536),
+                      setting("MCD_L1_BYTES",4194304,1,67108864),
+                      setting("MCD_L1_TTL_MS",5000,1,60000)};
+    if (cfg.local_entries && !cfg.port) throw std::invalid_argument("L1 requires Redis");
     return cfg;
 }
 std::string scoped(long long tenant,const std::string& suffix) {
