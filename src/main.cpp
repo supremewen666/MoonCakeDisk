@@ -102,7 +102,12 @@ HttpResponsePtr create_response(std::int64_t creator, std::string name) {
 // 成员逆序析构，先销毁队列，再释放任务回调借用的信号量。
 struct DatabaseWorkers {
     std::counting_semaphore<32> capacity{32};
+    // 16 条在途流各预留一次续租和一次释放，不与普通请求争入队资格。
+    // 共用原来的两条工作线程和两条连接，池大小保持不变。
+    std::counting_semaphore<32> lease_capacity{32};
     std::binary_semaphore cleanup{1};
+    metadata::Flights flights;
+    trantor::ConcurrentTaskQueue metadata_queue{2, "metadata"};
     trantor::ConcurrentTaskQueue queue{2, "tenant"};
 };
 
@@ -400,7 +405,9 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
 
 void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
     app().registerFilter(std::make_shared<AuthFilter>(std::move(verifier)));
-    app().registerHandler("/health", [](const HttpRequestPtr&, Reply&& reply) {
+    auto draining=std::make_shared<std::atomic_bool>(false);
+    app().registerHandler("/health", [draining](const HttpRequestPtr&, Reply&& reply) {
+        if (*draining) return reply(failure(k503ServiceUnavailable,"draining"));
         Json::Value body;
         body["status"] = "ok";
         reply(response(k200OK, body));
@@ -420,8 +427,21 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
     register_folders(workers);
     register_uploads(workers);
     if (remote_storage()) {
+        if (metadata::config().port) {
+            // 信号回调仅通知主循环。撤就绪后停止新下载，唤醒在途加载，
+            // 留出元数据截止时间和清理余量，异常退出仍由数据库 TTL 兜底。
+            auto shutdown=[workers,draining] {
+                app().getLoop()->queueInLoop([workers,draining] {
+                    if (draining->exchange(true)) return;
+                    workers->flights.drain();
+                    app().getLoop()->runAfter(2.25,[]{ app().quit(); });
+                });
+            };
+            app().setTermSignalHandler(shutdown).setIntSignalHandler(shutdown);
+        }
         app().registerHandler("/api/v1/tenants/{1}/files/{2}/content",
-            [workers](const HttpRequestPtr& req, Reply&& reply, std::string tenant, std::string file) {
+            [workers,draining](const HttpRequestPtr& req, Reply&& reply, std::string tenant, std::string file) {
+                if (*draining) return reply(failure(k503ServiceUnavailable,"draining"));
                 auto tid=parse_id(tenant), fid=parse_id(file);
                 if (!tid || !fid) return reply(failure(k400BadRequest,"invalid_id"));
                 auto actor=req->attributes()->get<AuthIdentity>("identity").user_id;
@@ -451,7 +471,7 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
                         gone->addHeader("Cache-Control","private, no-store");
                         return gone;
                     }
-                    if (plan->parts.empty()) {
+                    if (!plan->selection.bytes.length) {
                         const bool outside=plan->selection.kind==download::Kind::Unsatisfiable;
                         auto empty=HttpResponse::newHttpResponse(
                             outside ? k416RequestedRangeNotSatisfiable : k200OK,CT_APPLICATION_OCTET_STREAM);
@@ -470,18 +490,18 @@ void register_routes(std::shared_ptr<const TokenVerifier> verifier) {
                     transfer->tenant=*tid;
                     transfer->connection=connection;
                     transfer->reply=reply;
-                    // 与普通 SQL 共享有界队列。续租任务不能阻塞 EventLoop 或借用请求栈。
+                    // 与普通 SQL 共享工作线程，独立计入租约预算。续租任务不能阻塞 EventLoop 或借用请求栈。
                     transfer->dispatch=[weak=std::weak_ptr(workers)](std::function<void()> job) {
                         auto pool=weak.lock();
-                        if (!pool || !pool->capacity.try_acquire()) return false;
-                        pool->queue.runTaskInQueue([capacity=&pool->capacity,job=std::move(job)] {
+                        if (!pool || !pool->lease_capacity.try_acquire()) return false;
+                        pool->queue.runTaskInQueue([capacity=&pool->lease_capacity,job=std::move(job)] {
                             job();
                             capacity->release();
                         });
                         return true;
                     };
                     if (auto conn=connection.lock())
-                        conn->getLoop()->queueInLoop([transfer]{ transfer->schedule(); transfer->next(); });
+                        conn->getLoop()->queueInLoop([transfer,workers]{ transfer->start(workers->metadata_queue,workers->flights); });
                     return {};
                 });
             }, {Get, AuthFilter::classTypeName()});
@@ -531,6 +551,7 @@ int main() {
         if (number < 1 || number > 65535 || std::to_string(number) != port) {
             throw std::invalid_argument("port");
         }
+        metadata::config();
         start_storage();
         register_routes(std::move(verifier));
         std::jthread verifier_worker;
