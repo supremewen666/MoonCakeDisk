@@ -1,5 +1,5 @@
 #include <semaphore>
-#include "manifest_cache.hpp"
+#include "local_cache.hpp"
 #include "object_store.hpp"
 #include "upload_http.hpp"
 #include <charconv>
@@ -36,9 +36,21 @@ Result decode(const ManifestSlice& layout,std::string_view value) {
 
 Result load(const ManifestSlice& layout,Deadline end,const Active& active) {
     if (!active() || Clock::now()>=end) return {};
+    // 在 Flights 选出加载者之后才触碰本地索引，避免同键等待者逐个争用 LRU 锁。
+    // 所有路径共享同一份不可变结果。缓存不可分配时，仍然交付已验证的描述。
+    const auto& cfg=config();
+    static LocalCache<> local(cfg.local_entries,cfg.local_bytes,std::chrono::milliseconds(cfg.local_ttl_ms));
+    if (auto parts=local.get(layout.key)) return parts;
+    auto remember=[&](Result parts) {
+        if (cfg.local_entries && active() && Clock::now()<end) {
+            try { local.put(layout.key,parts); }
+            catch (const std::bad_alloc&) { /* 可选优化，分配失败按未驻留处理 */ }
+        }
+        return parts;
+    };
     auto reply=lookup(layout.key,end);
     if (reply.status==Status::Hit)
-        if (auto parts=decode(layout,reply.value)) return parts;
+        if (auto parts=decode(layout,reply.value)) return remember(std::move(parts));
     if (!active() || Clock::now()>=end) return {};
     // PostgreSQL 池只有两条连接。一个许可覆盖借连接到事务销毁的整个区间。
     // Redis 往返和用户回调都不能占住许可，否则慢缓存会让无关键饥饿。
@@ -53,6 +65,6 @@ Result load(const ManifestSlice& layout,Deadline end,const Active& active) {
     }
     if (active() && reply.status!=Status::Unavailable)
         fill(layout.key,encode(layout,*result),end);
-    return result;
+    return remember(std::move(result));
 }
 }

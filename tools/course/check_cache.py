@@ -191,6 +191,10 @@ def verify(
             origin.mode = ""
         return
 
+    if stage.startswith("6."):
+        from check_local import verify_local
+        return verify_local(cache,stage,port,path,auth,stranger,request,require,await_sql,sql,origin,
+                            version,data,file,folder,pid,env)
     await_sql(sql, idle)
     sql("SELECT pg_stat_statements_reset()")
     get()
