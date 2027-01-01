@@ -41,15 +41,23 @@ file(READ sql/003_read_folder.sql read_folder)
 file(READ sql/004_create_child.sql create_child)
 file(READ sql/008_folder_access.sql folder_access)
 configure_file(src/folder_sql.hpp.in folder_sql.hpp @ONLY)
-add_executable(mooncakedisk src/main.cpp src/create_tenant.cpp src/pg_store.cpp src/folder.cpp
+add_library(mooncake_storage STATIC src/create_tenant.cpp src/pg_store.cpp src/folder.cpp
     src/verification.cpp src/upload.cpp src/upload_http.cpp)
-target_include_directories(mooncakedisk PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(mooncake_storage PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 find_package(CURL 7.75 REQUIRED)
-target_sources(mooncakedisk PRIVATE src/object_store.cpp)
-target_link_libraries(mooncakedisk PRIVATE CURL::libcurl mooncake_auth Drogon::Drogon PostgreSQL::PostgreSQL)
+target_sources(mooncake_storage PRIVATE src/object_store.cpp src/redis.cpp src/manifest_cache.cpp)
+target_link_libraries(mooncake_storage PUBLIC CURL::libcurl mooncake_auth Drogon::Drogon PostgreSQL::PostgreSQL)
+
+add_executable(mooncakedisk src/main.cpp)
+target_link_libraries(mooncakedisk PRIVATE mooncake_storage)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(check_flight tools/course/check_flight.cpp)
+    target_include_directories(check_flight PRIVATE src)
+    target_link_libraries(check_flight PRIVATE mooncake_storage)
+    add_executable(check_redis tools/course/check_redis.cpp src/redis.cpp)
+    target_include_directories(check_redis PRIVATE src)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
     foreach(stage IN ITEMS 2.1e 2.1f 2.1g 2.2 2.3 2.4 2.5 3.1 3.2a 3.2 3.3 3.4a 3.4)
         add_test(NAME http_${stage}

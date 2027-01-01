@@ -1,5 +1,7 @@
 #pragma once
 #include "object_store.hpp"
+#include "flight.hpp"
+#include <trantor/utils/ConcurrentTaskQueue.h>
 #include "pg_store.hpp"
 #include <drogon/drogon.h>
 #include <atomic>
@@ -27,13 +29,16 @@ struct Stream : std::enable_shared_from_this<Stream> {
     Dispatch dispatch;
     std::atomic_bool stopped{false}; // 仅停止标志允许 Multi 线程跨线程读取
     unsigned retries{};
+    bool waiting{}; // 仅连接循环读写，超时和成功只允许一方接管回复
 
     ~Stream() {
         // 断连、回源错误和正常完成共用清理。队列拥塞、进程退出时靠数据库 TTL 兜底。
-        if (dispatch) dispatch([t=tenant,v=plan.version,id=plan.lease.id] {
+        // 归还下载名额之前必须完成清理尝试，否则新流会复用仍在排队的释放额度。
+        if (dispatch && dispatch([t=tenant,v=plan.version,id=plan.lease.id] {
             try { release_read(t,v,id); }
             catch (...) { LOG_WARN << "read lease release deferred"; }
-        });
+            slots.release();
+        })) return;
         slots.release();
     }
 
@@ -49,6 +54,12 @@ struct Stream : std::enable_shared_from_this<Stream> {
     }
     void stop() {
         stopped=true;
+        if (waiting) {
+            waiting=false;
+            auto error=HttpResponse::newHttpResponse();
+            error->setStatusCode(k503ServiceUnavailable);
+            return reply(error);
+        }
         if (auto conn=connection.lock()) conn->forceClose();
     }
     // 定时器不拥有下载。所有可变状态只在连接循环读写，数据库线程仅接收值副本。
@@ -95,6 +106,47 @@ struct Stream : std::enable_shared_from_this<Stream> {
                 self->schedule();
             });
         })) retry();
+    }
+
+    // 连接循环先启动租约保护，再交给有界缓存线程。后台只观察原子停止位和连接，
+    // 完成时回到同一个 EventLoop 再核对最新租约，迟到的回调不能恢复已终止的流。
+    void start(trantor::ConcurrentTaskQueue& queue,metadata::Flights& flights) {
+        schedule();
+        if (!plan.parts.empty()) return next();
+        auto conn=connection.lock();
+        if (!conn || !conn->connected() || !usable()) return;
+        auto end=plan.lease.start+std::chrono::seconds(2);
+        waiting=true;
+        conn->getLoop()->runAfter(std::max(.001,std::chrono::duration<double>(end-Clock::now()).count()),
+            [weak=weak_from_this()] {
+                if (auto self=weak.lock(); self && self->waiting) self->stop();
+            });
+        auto active=[weak=weak_from_this()] {
+            auto self=weak.lock();
+            if (!self || self->stopped.load()) return false;
+            auto c=self->connection.lock();
+            return c && c->connected();
+        };
+        auto finish=[self=shared_from_this(),loop=conn->getLoop(),end](metadata::Result result) {
+            loop->queueInLoop([self,end,result] {
+                auto c=self->connection.lock();
+                if (!c || !c->connected() || !self->usable()) return;
+                self->waiting=false;
+                if (result && Clock::now()<end) {
+                    try { self->plan.crop(*result); }
+                    catch (...) { return self->received({}); }
+                    return self->next();
+                }
+                self->received({});
+            });
+        };
+        if (!flights.join(plan.layout.key,active,finish,
+                [layout=plan.layout,end](const metadata::Active& any) {
+                    return metadata::load(layout,end,any);
+                },
+                [&queue](metadata::Flights::Job job){ queue.runTaskInQueue(std::move(job)); },
+                metadata::config().merge)) return stop();
+
     }
 
     void next() {

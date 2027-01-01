@@ -164,7 +164,7 @@ def minio(tmp, env):
                 thread.join()
 
 
-def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False, resume=False, race=None, leases=False, outage=False, baseline=False):
+def check_storage(server, sql, auth, stranger, request, require, await_sql, wait_ready, binary, tmp, env, origin, ranges=False, resume=False, race=None, leases=False, outage=False, baseline=False, cache=None, stage=None):
     root = "/api/v1/tenants/1"
     folder = request(root+"/folders/root/children",201,auth,{"name":"remote"})["id"]
     port = int(env["MCD_PORT"])
@@ -243,6 +243,10 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
             SELECT tenant_id,manifest_id,gen_random_uuid(),1,0,decode(repeat('00',32),'hex'),'[]'::jsonb
             FROM file_versions WHERE tenant_id=88;
         ANALYZE files; ANALYZE file_versions; ANALYZE upload_manifests;
+        EXPLAIN (ANALYZE, BUFFERS) SELECT current_version_id FROM files
+            WHERE tenant_id=1 AND file_id={file} AND folder_id={folder} FOR SHARE;
+        EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM file_versions
+            WHERE tenant_id=1 AND file_id={file} AND version_id='00000000-0000-0000-0000-000000000000';
         PREPARE download(bigint,bigint,bigint) AS {query};
         EXPLAIN (ANALYZE, BUFFERS) EXECUTE download(1,{file},{folder});
         PREPARE parts(bigint,uuid,int,int) AS {part_query};
@@ -319,7 +323,10 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
     require(sql("SELECT published_bytes FROM tenant_quotas WHERE tenant_id=1")==str(total),"0.1 提前扣费")
     restart = tmp/"fresh-api"
     restart.mkdir()
-    with sp.Popen([binary],cwd=restart,env=env) as second:
+    # 单独保存压测期间的服务日志，避免 C++ 缓冲输出插入 Python 的逐请求 JSON 中间。
+    with contextlib.ExitStack() as stack:
+        output=stack.enter_context((tmp/"api.log").open("wb")) if getattr(cache,"benchmark",False) else None
+        second=stack.enter_context(sp.Popen([binary],cwd=restart,env=env,stdout=output))
         try:
             wait_ready(second)
             read(file,v7,current)
@@ -328,6 +335,11 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
                 from check_resume import interrupt_v7
                 reconnect = interrupt_v7(port,content,root+f"/folders/{folder}/acl/91",auth,stranger,
                                           request,require,origin,tmp,v7,current,small["version_id"],sql,race)
+            if cache:
+                # 发布前强制保留旧指针，发布路径没有 Redis 写权限。
+                pointer=f"mcd:1:1:current:{file}"
+                require(cache.cli("SET",pointer,current)=="OK","预置 v7 失败")
+                require(cache.cli("ACL","SETUSER","default","-set")=="OK","阻止刷新失败")
             # 让数据库快照证明提交完成，客户端不读取 HTTP 响应。按首次快照验证重放。
             payload = json.dumps(params).encode()
             start = time.monotonic()
@@ -344,6 +356,16 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
                     "0.2 配额重复")
             read(file,v8,original["data"]["version_id"])
             print(f"通过 0.2 API {second.pid} 丢响应，同键恢复唯一 v8，配额一次，耗时 {time.monotonic()-start:.3f}s")
+            if cache:
+                require(cache.cli("GET",pointer)==current,"5.7 旧指针被刷新")
+                require(cache.cli("SET",pointer,"invalid").startswith("NOPERM"),"5.7 刷新未受阻")
+                cache.cli("ACL","SETUSER","default","+set")
+                # 写拒绝触发熔断，等待冷却期结束，保持 v8 首片冷态。
+                time.sleep(.30)
+                print("5.7 Redis 保持 v7，首次 latest=v8，重放结算一次")
+                from check_cache import verify
+                verify(cache,stage,port,content,auth,stranger,request,require,await_sql,sql,origin,
+                       original["data"]["version_id"],v8,file,folder,second.pid,env,upload)
             if ranges:
                 from check_range import check_offsets
                 sample = bytes(range(26))

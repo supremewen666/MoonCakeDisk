@@ -47,6 +47,7 @@ struct ChunkRead {
     download::ByteRange slice; // 片内坐标，不能与 selection 的文件坐标混用
 };
 #include <chrono>
+#include <functional>
 struct ReadLease {
     std::string id;
     std::chrono::milliseconds ttl{};
@@ -56,6 +57,16 @@ enum class Renewal { Extended, Lost, Retry };
 Renewal renew_read(std::int64_t tenant, const std::string& version, const ReadLease& lease);
 void release_read(std::int64_t tenant, const std::string& version, const std::string& id);
 
+// 跨事务只传不可变的主库布局。这里不含请求偏移、租约或任何 PGresult 视图。
+struct ManifestSlice {
+    std::int64_t tenant{};
+    std::string manifest, key;
+    std::uint64_t size{}, stride{}, first{}, last{};
+};
+using Descriptors = std::vector<ChunkRead>;
+Descriptors fetch_descriptors(const ManifestSlice&, std::chrono::steady_clock::time_point,
+                              const std::function<bool()>& active);
+
 struct DownloadPlan {
     std::string version;
     std::uint64_t size;
@@ -63,6 +74,8 @@ struct DownloadPlan {
     std::vector<ChunkRead> parts;
     ReadLease lease{};
     bool gone = false;
+    ManifestSlice layout{};
+    void crop(const Descriptors&);
 };
 std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
                                              std::int64_t file, std::string_view range,

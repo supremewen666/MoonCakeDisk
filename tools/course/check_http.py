@@ -20,12 +20,13 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = Path(sys.argv[1]).resolve()
 STAGE = sys.argv[2]
 BASELINE = STAGE=="4.5" and sys.argv[3:]==["baseline"]
+CACHE = sys.argv[3] if len(sys.argv)>3 and sys.argv[3].startswith("5.") else None
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def require(ok, detail):
     if not ok:
-        raise AssertionError(f"{STAGE} · {detail}")
+        raise AssertionError(f"{CACHE or STAGE} · {detail}")
 
 
 def run(*args, data=None, env=None):
@@ -60,7 +61,7 @@ def postgres(tmp, env):
     run(bindir / "initdb", "-D", cluster, "--no-locale", "-E", "UTF8", "-U", "mcd_test",
         "--auth-local=trust", "--auth-host=reject", env=env)
     ctl = [bindir / "pg_ctl", "-D", cluster, "-w"]
-    extra = " -c shared_preload_libraries=pg_stat_statements" if BASELINE else ""
+    extra = " -c shared_preload_libraries=pg_stat_statements" if BASELINE or CACHE else ""
     run(*ctl, "-l", tmp / "postgres.log", "-o", f"-k {tmp} -c listen_addresses='' -p 5432"+extra,
         "start", env=env)
     try:
@@ -82,7 +83,7 @@ def postgres(tmp, env):
                     control.stdin.close()
                     control.wait(timeout=3)
         sql.gate = gate
-        if BASELINE:
+        if BASELINE or CACHE:
             sql("CREATE EXTENSION pg_stat_statements")
         for script in ["001_create_tenant_members.sql", "005_create_tenants.sql", "006_tenant_lifecycle.sql", "007_folders.sql"]:
             sql((ROOT / "sql" / script).read_text())
@@ -835,9 +836,9 @@ def check_api(server, key, other_key, sql):
         if STAGE in ("4.1", "4.2", "4.3", "4.4", "4.5"):
             from check_storage import check_storage
             check_storage(server, sql, auth, "Bearer " + token(key, sub="91"), request,
-                          require, await_sql, wait_ready, SERVER, tmp, env, origin, ranges=STAGE in ("4.2", "4.3", "4.4", "4.5"),
-                          resume=STAGE in ("4.3", "4.4", "4.5"), race=race, leases=STAGE in ("4.4", "4.5"),
-                          outage=STAGE=="4.5", baseline=BASELINE)
+                          require, await_sql, wait_ready, SERVER, tmp, env, origin, ranges=not CACHE and STAGE in ("4.2", "4.3", "4.4", "4.5"),
+                          resume=not CACHE and STAGE in ("4.3", "4.4", "4.5"), race=race, leases=not CACHE and STAGE in ("4.4", "4.5"),
+                          outage=STAGE=="4.5" and not CACHE, baseline=BASELINE, cache=cache, stage=CACHE)
         if STAGE == "3.1":
             check_uploads(server, sql, auth, key)
         if STAGE == "3.2":
@@ -890,14 +891,27 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         env["MCD_UPLOAD_DIR"] = str(storage)
     from check_storage import minio
     with (minio(tmp,env) if STAGE in ("4.1", "4.2", "4.3", "4.4", "4.5") else contextlib.nullcontext()) as origin, postgres(tmp, env) as database:
-        server = sp.Popen([SERVER], cwd=tmp, env=env)
-        try:
-            check_api(server, key, other_key, database)
-        finally:
-            if server.poll() is None:
-                server.terminate()
+        from check_cache import isolated
+        with (isolated(tmp) if CACHE else contextlib.nullcontext()) as cache:
+            if CACHE:
+                env.update(MCD_REDIS_PORT=cache.port, MCD_REDIS_NEGATIVE="1")
+                if sys.argv[-1]=="baseline":
+                    env["MCD_REDIS_NEGATIVE"]="0"
+                    cache.mode=os.getenv("STAGE5_MODE","merged")
+                    require(cache.mode in ("off","redis","merged","whole"),"未知对照配置")
+                    if cache.mode=="off":
+                        env.pop("MCD_REDIS_PORT")
+                    env["MCD_REDIS_MERGE"]="0" if cache.mode=="redis" else "1"
+                    env["MCD_REDIS_WHOLE"]="1" if cache.mode=="whole" else "0"
+                    cache.benchmark=True
+            server = sp.Popen([SERVER], cwd=tmp, env=env)
             try:
-                server.wait(timeout=5)
-            except sp.TimeoutExpired:
-                server.kill()
-                server.wait()
+                check_api(server, key, other_key, database)
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    server.kill()
+                    server.wait()

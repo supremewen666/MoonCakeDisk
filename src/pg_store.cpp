@@ -1,3 +1,6 @@
+#include <poll.h>
+#include "object_store.hpp"
+#include "redis.hpp"
 #include <trantor/utils/Logger.h>
 #include <limits>
 #include "publish.hpp"
@@ -77,6 +80,33 @@ class PgWork : public UnitOfWork, public MembershipWork,
     bool active_ = false;
 
 protected:
+    // 只有可合并的切片查询走此路径。等待时周期性检查全体等待者，
+    // 最后一个退出才撤销 SQL。必须消费到最后一个结果再归还连接，
+    // 失败路径由工作单元析构回滚，statement_timeout 是取消消息丢失的兜底。
+    Result cancellable_parts(std::initializer_list<const char*> params,const std::function<bool()>& active) {
+        auto db=db_.get();
+        if (!active() || !PQsendQueryParams(db,folder_sql::download_parts,params.size(),nullptr,
+                                            params.begin(),nullptr,nullptr,0))
+            throw StorageFailure("slice send");
+        while (PQisBusy(db)) {
+            if (!active()) {
+                std::unique_ptr<PGcancel,decltype(&PQfreeCancel)> cancel(PQgetCancel(db),PQfreeCancel);
+                char error[256]{};
+                if (cancel) PQcancel(cancel.get(),error,sizeof error);
+                break;
+            }
+            pollfd fd{PQsocket(db),POLLIN,0};
+            auto n=poll(&fd,1,10);
+            if (n<0 && errno==EINTR) continue;
+            if (n<0 || (n && !PQconsumeInput(db))) throw StorageFailure("slice receive");
+        }
+        Result result(PQgetResult(db),PQclear);
+        while (auto more=PQgetResult(db)) PQclear(more);
+        if (!result || PQresultStatus(result.get())!=PGRES_TUPLES_OK || !active())
+            throw StorageFailure("slice cancelled or failed");
+        return result;
+    }
+
     Result execute(const char* sql, std::initializer_list<const char*> args = {}) {
         // 参数和 SQL 文本分离。同步调用结束前，args 中的字符串由调用者持有。
         Result result(PQexecParams(db_.get(), sql, static_cast<int>(args.size()), nullptr,
@@ -993,24 +1023,90 @@ namespace {
 class DownloadWork final : public PgFolderWork {
 public:
     using PgFolderWork::PgFolderWork;
-    std::optional<DownloadPlan> resolve(std::string file, std::string_view range,
-                                        const std::optional<std::string>& version) {
+    Descriptors parts(const ManifestSlice& layout,const std::function<bool()>& active={}) {
+        auto first=std::to_string(layout.first),last=std::to_string(layout.last);
+        const std::initializer_list<const char*> params{tenant_.c_str(),layout.manifest.c_str(),
+                                                       first.c_str(),last.c_str()};
+        auto rows=active ? cancellable_parts(params,active) : execute(folder_sql::download_parts,params);
+        if (PQntuples(rows.get())!=layout.last-layout.first+1) throw StorageFailure("missing parts");
+        Descriptors result;
+        for (int i=0; i<PQntuples(rows.get()); ++i) {
+            auto length=std::stoull(PQgetvalue(rows.get(),i,1));
+            if (length!=std::min(layout.stride,layout.size-(layout.first+i)*layout.stride))
+                throw StorageFailure("manifest size");
+            result.push_back({PQgetvalue(rows.get(),i,0),length,PQgetvalue(rows.get(),i,2),{}});
+        }
+        return result;
+    }
+    Descriptors load(const ManifestSlice& layout, metadata::Deadline end,
+                              const std::function<bool()>& active) {
+        // 排队和借连接都消耗预算。SQL 仅获得剩余时间，不沿用普通事务的三秒上限。
+        auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(end-metadata::Clock::now()).count();
+        if (ms<=0) throw StorageFailure("slice timeout");
+        execute("SELECT set_config('statement_timeout',$1,true)",{std::to_string(ms).c_str()});
+        auto result=parts(layout,active);
+        commit();
+        return result;
+    }
+
+    std::optional<std::string> authorize(const std::string& file) {
         if (!lock_actor()) return {};
         auto row = execute("SELECT folder_id FROM files WHERE tenant_id=$1 AND file_id=$2",
                            {tenant_.c_str(),file.c_str()});
         if (!PQntuples(row.get())) return {};
         auto folder = std::stoll(PQgetvalue(row.get(),0,0));
         if (!lock_folder(folder,false) || check_access(folder,false)) return {};
+        return std::to_string(folder);
+    }
+
+    // 负项仅对这个文件的当前发布代次有效。目录锁之后重新确认归属，
+    // 文件共享锁与发布互斥；返回的字符串在工作单元析构后依然有效。
+    std::string generation(const std::string& file,const std::string& folder,const std::string& version) {
+        auto row=execute("SELECT current_version_id FROM files WHERE tenant_id=$1 AND file_id=$2 "
+                         "AND folder_id=$3 FOR SHARE",{tenant_.c_str(),file.c_str(),folder.c_str()});
+        if (!PQntuples(row.get())) return {};
+        return metadata::scoped(target_.tenant,"n:"+file+":"+version+":"+PQgetvalue(row.get(),0,0));
+    }
+
+    std::string probe(const std::string& file,const std::string& version) {
+        auto folder=authorize(file);
+        if (!folder) return {};
+        auto key=generation(file,*folder,version);
+        commit();
+        return key;
+    }
+
+    std::optional<DownloadPlan> resolve(std::string file, std::string_view range,
+                                        const std::optional<std::string>& version,
+                                        const std::string& hit, std::string& absent) {
+        auto folder=authorize(file);
+        if (!folder) return {};
+        std::string key;
+        if (version && metadata::config().port && metadata::config().negative) {
+            key=generation(file,*folder,*version);
+            if (key.empty() || key==hit) return {};
+        }
         // UUID 只决定读哪份内容。两条路径共用上面的当前成员和 ACL 检查，
         // 必须先通过授权再解析 Range，避免用 416 泄露受限文件的大小。
-        const char* directory=PQgetvalue(row.get(),0,0);
+        const char* directory=folder->c_str();
         // 最新指针与替换事务互斥。等锁后再取新快照，不能拿旧指针回答最新版请求。
         if (!version) execute("SELECT 1 FROM files WHERE tenant_id=$1 AND file_id=$2 FOR SHARE",
                               {tenant_.c_str(),file.c_str()});
         auto rows = version
             ? execute(folder_sql::download_version,{tenant_.c_str(),file.c_str(),directory,version->c_str()})
             : execute(folder_sql::download_current,{tenant_.c_str(),file.c_str(),directory});
-        if (version && !PQntuples(rows.get())) return {};
+        if (version && !PQntuples(rows.get())) {
+            // JOIN 零行也可能是已发布版本缺少清单，不能据此污染负缓存。
+            if (!key.empty()) {
+                auto present=execute("SELECT 1 FROM file_versions WHERE tenant_id=$1 AND file_id=$2 AND version_id=$3",
+                                     {tenant_.c_str(),file.c_str(),version->c_str()});
+                if (!PQntuples(present.get())) {
+                    commit();
+                    absent=key;
+                }
+            }
+            return {};
+        }
         if (PQntuples(rows.get())!=1) throw StorageFailure("invalid manifest count");
         auto field=[&](int col) { return PQgetvalue(rows.get(),0,col); };
         // 4.4-01 先锁稳定存在的生命周期行，直到租约插入提交。GC 必须取同一行排他锁。
@@ -1041,22 +1137,18 @@ public:
             throw StorageFailure("manifest layout");
         auto [offset,remaining]=selected.bytes;
         auto first=offset/stride, last=(offset+remaining-1)/stride;
-        auto local=offset%stride;
-        // 第二条语句只使用刚才固定的不可变清单。并发发布无法混入新版本片段。
-        auto parts=execute(folder_sql::download_parts,{tenant_.c_str(),field(2),
-                           std::to_string(first).c_str(),std::to_string(last).c_str()});
-        if (PQntuples(parts.get())!=last-first+1) throw StorageFailure("missing parts");
-        for (int i=0; i<PQntuples(parts.get()); ++i) {
-            std::uint64_t length=std::stoull(PQgetvalue(parts.get(),i,1));
-            if (length!=std::min<std::uint64_t>(stride,size-(first+i)*stride) || local>=length)
-                throw StorageFailure("manifest size");
-            const auto take=std::min(remaining,length-local);
-            plan.parts.push_back({PQgetvalue(parts.get(),i,0),length,PQgetvalue(parts.get(),i,2),
-                                  {local,take}});
-            remaining-=take;
-            local=0;
+        // 实验开关只扩大元数据覆盖范围，真实对象 GET 仍严格按请求裁剪。
+        if (metadata::config().port && metadata::config().whole && (size-1)/stride<256) {
+            first=0;
+            last=(size-1)/stride;
         }
-        if (remaining) throw StorageFailure("manifest incomplete");
+        plan.layout={target_.tenant,field(2),metadata::scoped(target_.tenant,"p:"+file+":"+
+                     plan.version+":"+field(2)+":"+std::to_string(first)+":"+std::to_string(last)),
+                     size,stride,first,last};
+        // 关闭缓存或超出单项字节预算时保留原事务路径。有效小项先授租并提交，
+        // 销毁 DownloadWork 归还池连接之后才允许向 Redis 发包。
+        if (!metadata::config().port || last-first>=256)
+            plan.crop(parts(plan.layout));
         // 空文件、416 无对象 I/O，前面直接提交。以请求发出前的单调时间覆盖数据库往返。
         plan.lease.start=std::chrono::steady_clock::now();
         auto grant=execute("INSERT INTO read_leases(tenant_id,version_id,expires_at) "
@@ -1070,10 +1162,45 @@ public:
     }
 };
 }
+Descriptors fetch_descriptors(const ManifestSlice& layout, metadata::Deadline end,
+                              const std::function<bool()>& active) {
+    return DownloadWork({layout.tenant,0,{}}).load(layout,end,active);
+}
+
+// 同一片可服务不同偏移。共享结果永远不写入请求自己的 slice 坐标。
+void DownloadPlan::crop(const Descriptors& descriptors) {
+    auto remaining=selection.bytes.length;
+    auto local=selection.bytes.offset%layout.stride;
+    auto skip=selection.bytes.offset/layout.stride-layout.first;
+    for (const auto& part:descriptors) {
+        if (skip) { --skip; continue; }
+        if (!remaining) break;
+        if (local>=part.size) throw StorageFailure("manifest offset");
+        auto take=std::min(remaining,part.size-local);
+        parts.push_back({part.object,part.size,part.digest,{local,take}});
+        remaining-=take;
+        local=0;
+    }
+    if (remaining) throw StorageFailure("manifest incomplete");
+}
+
 std::optional<DownloadPlan> resolve_download(std::int64_t tenant, std::int64_t actor,
                                              std::int64_t file, std::string_view range,
                                              const std::optional<std::string>& version) {
-    return DownloadWork({tenant,actor,{}}).resolve(std::to_string(file),range,version);
+    using namespace std::chrono_literals;
+    const auto id=std::to_string(file);
+    std::string hit,absent;
+    auto deadline=metadata::Clock::now()+2s;
+    if (version && metadata::config().port && metadata::config().negative) {
+        // 分号是临时工作单元的生命周期边界。两次 Redis 调用均不持有连接或锁。
+        auto key=DownloadWork({tenant,actor,{}}).probe(id,*version);
+        if (key.empty()) return {};
+        auto reply=metadata::lookup(key,deadline);
+        if (reply.status==metadata::Status::Hit && reply.value==digest_hex(key+"#absent")) hit=key;
+    }
+    auto plan=DownloadWork({tenant,actor,{}}).resolve(id,range,version,hit,absent);
+    if (!absent.empty()) metadata::fill(absent,digest_hex(absent+"#absent"),deadline,true);
+    return plan;
 }
 
 // 续租与准入共享版本锁。过期只阻止新流，原流必须持有仍然有效的同一个 UUID。

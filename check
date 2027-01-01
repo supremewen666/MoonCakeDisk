@@ -2,6 +2,19 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    5.[1-8])
+        case "${2:-}" in
+            hint|hint2) exec python3 tools/course/check_cache.py "$1" "$2" ;;
+            fast|baseline) ;;
+            "") ./check 4.5 ;;
+            *) exit 2 ;;
+        esac
+        cmake --build --preset dev --target check_redis check_flight mooncakedisk
+        python3 tools/course/check_cache.py
+        if [ "$1" != 5.1 ]; then
+            exec python3 tools/course/check_http.py build/dev/mooncakedisk 4.5 "$1" "${2:-}"
+        fi
+        exit 0 ;;
     4.5)
         case "${2:-}" in
             hint) echo '提示 1：检查 src/download.hpp 的首片与后续分片失败路径，确认客户端能识别短读。'; exit 0 ;;
