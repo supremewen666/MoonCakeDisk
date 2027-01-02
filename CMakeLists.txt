@@ -53,6 +53,10 @@ target_link_libraries(mooncakedisk PRIVATE mooncake_storage)
 
 include(CTest)
 if(BUILD_TESTING)
+    # 仅这个进程具有事务提交后暂停回复的能力，生产目标不编译故障入口。
+    add_executable(check_cluster EXCLUDE_FROM_ALL src/main.cpp)
+    target_compile_definitions(check_cluster PRIVATE MCD_CLUSTER_TEST)
+    target_link_libraries(check_cluster PRIVATE mooncake_storage)
     add_executable(check_flight tools/course/check_flight.cpp)
     target_include_directories(check_flight PRIVATE src)
     target_link_libraries(check_flight PRIVATE mooncake_storage)

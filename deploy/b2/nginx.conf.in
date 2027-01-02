@@ -1,0 +1,74 @@
+# B2 回环验收配置。只用专用测试 CA 签发的客户端证书分配网关额度。
+worker_processes 1;
+worker_shutdown_timeout 5s;
+pid nginx.pid;
+error_log logs/error.log crit;
+events { worker_connections 256; }
+http {
+    # 不记录 URI、JWT 或正文。路由头仅用于隔离验收，不能向公网暴露。
+    log_format audit '$msec $request_id $status $upstream_addr $upstream_status';
+    access_log logs/routes audit;
+    map $ssl_client_s_dn $bucket {
+        default "";
+        "CN=tenant-1" 1;
+        "CN=tenant-4" 4;
+    }
+    # 同一凭证不能为另一企业的路径消费额度。所有业务路由仍验证 JWT。
+    map "$bucket:$uri" $allowed {
+        default 0;
+        ~^1:/api/v1/tenants/1(/|$) 1;
+        ~^4:/api/v1/tenants/4(/|$) 1;
+        ~^[14]:/api/v1/tenants/ 0;
+        ~^[14]:/ 1;
+    }
+    limit_req_zone $bucket zone=tenant:1m rate=@RATE@r/s;
+    upstream api {
+        zone api 256k;
+        server 127.0.0.1:@A@ max_fails=1 fail_timeout=2s max_conns=32;
+        server 127.0.0.1:@B@ max_fails=1 fail_timeout=2s max_conns=32;
+        # 保持备用节点可用，避免全部主节点失败后每个请求都重新尝试主节点。
+        server 127.0.0.1:@FALLBACK@ backup;
+        keepalive 8;
+    }
+    server {
+        listen 127.0.0.1:@FALLBACK@;
+        return 503;
+    }
+    server {
+        listen 127.0.0.1:@PORT@ ssl;
+        ssl_certificate server.crt;
+        ssl_certificate_key server.key;
+        ssl_client_certificate ca.crt;
+        ssl_verify_client on;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        client_max_body_size 5m;
+        client_body_timeout 5s;
+        client_header_timeout 5s;
+        send_timeout 10s;
+        keepalive_timeout 10s;
+        if ($allowed = 0) { return 403; }
+        location / {
+            limit_req zone=tenant burst=16 nodelay;
+            limit_req_status 429;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header X-Tenant-Id "";
+            proxy_set_header X-Request-Id $request_id;
+            proxy_set_header Authorization $http_authorization;
+            proxy_set_header Range $http_range;
+            proxy_set_header Idempotency-Key $http_idempotency_key;
+            proxy_hide_header X-Route;
+            add_header X-Route $upstream_addr always;
+            add_header X-Gateway-Request $request_id always;
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_connect_timeout 200ms;
+            proxy_read_timeout 10s;
+            proxy_send_timeout 10s;
+            # 不重放已送出的非幂等请求，不因业务 4xx/503 切节点。
+            proxy_next_upstream error timeout;
+            proxy_next_upstream_tries 3;
+            proxy_pass http://api;
+        }
+    }
+}

@@ -1,0 +1,46 @@
+# Linux 单机部署。API 和 Redis 适配器均只使用回环地址，保留相同网络命名空间。
+# PostgreSQL、MinIO 和可选 Redis 由宿主机提供，两个 API 共享同一份部署配置。
+name: mooncake-b2
+x-api: &api
+  image: ${MCD_API_IMAGE:?supply a Linux image with mooncakedisk and curl}
+  network_mode: host
+  entrypoint: ["/usr/local/bin/mooncakedisk"]
+  env_file: ["${MCD_SERVICE_ENV:?absolute path to the private service environment}"]
+  volumes:
+    - "${MCD_JWT_PUBLIC:?absolute path to JWT public key}:/run/public.pem:ro"
+  stop_grace_period: 15s
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsS --max-time 1 http://127.0.0.1:$$MCD_PORT/health"]
+    interval: 2s
+    timeout: 2s
+    retries: 3
+services:
+  api-a:
+    <<: *api
+    environment:
+      MCD_PUBLIC_KEY: /run/public.pem
+      MCD_PORT: "18081"
+      MCD_VERIFIER: "1"
+  api-b:
+    <<: *api
+    environment:
+      MCD_PUBLIC_KEY: /run/public.pem
+      MCD_PORT: "18082"
+      MCD_VERIFIER: "0"
+  gateway:
+    image: nginx:1.28.3
+    network_mode: host
+    depends_on:
+      api-a: {condition: service_healthy}
+      api-b: {condition: service_healthy}
+    volumes:
+      - "./nginx.conf.in:/run/b2.conf.in:ro"
+      - "${MCD_EDGE_TLS:?directory containing only ca.crt server.crt server.key}:/run/tls:ro"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mkdir -p /tmp/b2/logs
+        cd /tmp/b2
+        ln -sf /run/tls/ca.crt /run/tls/server.crt /run/tls/server.key .
+        sed 's/@A@/18081/g;s/@B@/18082/g;s/@FALLBACK@/18083/g;s/@PORT@/18443/g;s/@RATE@/10/g' /run/b2.conf.in > nginx.conf
+        exec nginx -p /tmp/b2/ -c nginx.conf -g 'daemon off;'

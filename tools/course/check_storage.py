@@ -222,6 +222,10 @@ def check_storage(server, sql, auth, stranger, request, require, await_sql, wait
         path = upload(v7,"drop" if n==7 else "")
         result = request(path+"/publish",201,auth,dict(base_version_id=current))["data"]
         current,file = result["version_id"],result["file_id"]
+    if stage and stage.startswith(("7.", "8.")):
+        from check_cluster import cluster
+        return cluster(stage, server, binary, tmp, env, cache, origin, sql, auth, stranger,
+                       root, folder, upload, file, current, total, v7, require, await_sql)
     # 复用应用查询，加入一万份背景清单观察租户过滤与索引。数据仅在本事务内可见。
     query = (Path(__file__).resolve().parents[2]/"sql/download_current.sql").read_text()
     part_query = (Path(__file__).resolve().parents[2]/"sql/download_parts.sql").read_text()
