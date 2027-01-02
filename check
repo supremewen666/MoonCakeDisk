@@ -2,6 +2,29 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    7.[1-3]|8.[1-3])
+        case "$1" in
+            7.1) first="核对两端身份和目录"; second="比较 PID 和跨租户 404" ;;
+            7.2) first="定位事务与回调之间的窗口"; second="核对幂等快照、版本、清单和配额" ;;
+            7.3) first="区分收到与已落盘"; second="fsync 后固定版本和偏移，复算摘要" ;;
+            8.1) first="核对网关与直连"; second="比较上游地址、Range 和鉴权响应" ;;
+            8.2) first="阻塞第三片后停 A"; second="先验证短读，再向 B 发独立请求" ;;
+            8.3) first="区分配额和熔断"; second="核对证书、429 和冷却期的真实上游地址" ;;
+        esac
+        case "${2:-}" in
+            hint) echo "$first"; exit 0 ;;
+            hint2) echo "${first}。${second}"; exit 0 ;;
+            fast) ;;
+            baseline) [ "$1" = 8.3 ] || exit 2 ;;
+            "") ./check 6.3
+                for step in 7.1 7.2 7.3 8.1 8.2 8.3; do
+                    [ "$step" = "$1" ] && break
+                    ./check "$step" fast
+                done ;;
+            *) exit 2 ;;
+        esac
+        cmake --build --preset dev --target check_cluster
+        exec python3 tools/course/check_http.py build/dev/check_cluster 4.5 "$1" "${2:-}" ;;
     6.[1-3])
         case "$1" in
             6.1) first="检查命中后谁是最近使用的节点"; second="local_cache.hpp 用 splice 提升，淘汰前先删除索引视图" ;;

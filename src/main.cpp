@@ -362,6 +362,17 @@ void register_uploads(const std::shared_ptr<DatabaseWorkers>& workers) {
             const auto elapsed = std::chrono::steady_clock::now() - start;
             const auto request_id = drogon::utils::getUuid();
             response->addHeader("X-Request-Id", request_id);
+#ifdef MCD_CLUSTER_TEST
+            // 测试进程的私有工作目录是控制面。handle_publish 已返回且事务已销毁，
+            // 此时尚未调用 Drogon 回复回调。只由夹具创建标记，HTTP 输入无法开启。
+            if (std::string_view(operation) == "publish_upload" && response->statusCode() == k201Created
+                && std::ifstream("arm-publish")) {
+                std::ofstream("publish-committed") << request_id;
+                const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (std::chrono::steady_clock::now() < limit && std::ifstream("arm-publish"))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+#endif
             LOG_INFO << "request_id=" << request_id << " operation=" << operation
                      << " status=" << static_cast<int>(response->statusCode())
                      << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
@@ -555,11 +566,18 @@ int main() {
         start_storage();
         register_routes(std::move(verifier));
         std::jthread verifier_worker;
-        if (remote_storage() || !setting("MCD_UPLOAD_DIR", "").empty()) verifier_worker = std::jthread(verify_uploads);
+        // Stage 3.2 的启动恢复会重新排队所有 verifying 行。B2 只允许指定实例
+        // 执行恢复和消费。其他 API 仍能提交 pending，独立的校验线程从主库领取。
+        // 兼容单机默认值，非法配置拒绝启动，不能静默开启第二个消费者。
+        const auto verifier_role = setting("MCD_VERIFIER", "1");
+        if (verifier_role != "0" && verifier_role != "1")
+            throw std::invalid_argument("MCD_VERIFIER");
+        if (verifier_role == "1" && (remote_storage() || !setting("MCD_UPLOAD_DIR", "").empty()))
+            verifier_worker = std::jthread(verify_uploads);
         drogon::app().setThreadNum(2).setClientMaxBodySize(max_part_bytes).setFileTypes({})
                      .addListener("127.0.0.1", number).run();
     } catch (const std::exception&) {
-        std::cerr << "MoonCakeDisk startup failed. Check MCD_PUBLIC_KEY, issuer, audience and port.\n";
+        std::cerr << "MoonCakeDisk startup failed. Check MCD_PUBLIC_KEY, issuer, audience, port and MCD_VERIFIER.\n";
         return 1;
     }
 }

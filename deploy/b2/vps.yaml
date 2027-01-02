@@ -1,0 +1,28 @@
+# 单核 1 GiB 的实验预算，未经服务器实测。用 docker stats 复核工作集。
+services:
+  api-a:
+    build:
+      args:
+        JOBS: "1"
+        RELEASE_FLAGS: "-O1 -DNDEBUG"
+    mem_limit: 112m
+    environment: &cache
+      MCD_L1_ENTRIES: "128"
+      MCD_L1_BYTES: "1048576"
+  api-b:
+    mem_limit: 112m
+    environment: *cache
+  db:
+    mem_limit: 128m
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=15432", "-c", "shared_buffers=24MB", "-c", "max_connections=20", "-c", "work_mem=1MB", "-c", "maintenance_work_mem=16MB"]
+  origin:
+    mem_limit: 224m
+    environment:
+      GOMEMLIMIT: 160MiB
+      GOMAXPROCS: "1"
+  redis:
+    mem_limit: 64m
+  bucket:
+    mem_limit: 32m
+  gateway:
+    mem_limit: 48m

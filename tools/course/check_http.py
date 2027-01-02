@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = Path(sys.argv[1]).resolve()
 STAGE = sys.argv[2]
 BASELINE = STAGE=="4.5" and sys.argv[3:]==["baseline"]
-CACHE = sys.argv[3] if len(sys.argv)>3 and sys.argv[3].startswith(("5.","6.")) else None
+CACHE = sys.argv[3] if len(sys.argv)>3 and sys.argv[3].startswith(("5.","6.","7.","8.")) else None
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -895,9 +895,12 @@ with tempfile.TemporaryDirectory(prefix="mcd-", dir="/tmp") as directory:
         with (isolated(tmp) if CACHE else contextlib.nullcontext()) as cache:
             if CACHE:
                 env.update(MCD_REDIS_PORT=cache.port, MCD_REDIS_NEGATIVE="1")
-                if CACHE.startswith("6."):
+                if CACHE.startswith(("6.","7.","8.")):
                     env.update(MCD_REDIS_NEGATIVE="0", MCD_L1_ENTRIES="1024", MCD_L1_TTL_MS="800")
-                if sys.argv[-1]=="baseline":
+                if CACHE.startswith(("7.","8.")):
+                    cache.measure = sys.argv[-1]=="baseline"
+                    env["MCD_L1_TTL_MS"]="5000"
+                elif sys.argv[-1]=="baseline":
                     env["MCD_REDIS_NEGATIVE"]="0"
                     cache.mode=os.getenv("STAGE5_MODE","merged")
                     if CACHE.startswith("6."):

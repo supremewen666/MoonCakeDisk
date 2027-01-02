@@ -128,7 +128,7 @@ HttpResponsePtr handle_upload(const HttpRequestPtr& request, const UploadTarget&
                 return answer(k400BadRequest, "INVALID_REVISION");
             revision = value.asInt64();
         }
-        // 未启用校验线程时不能承诺异步受理，空文件同样适用。
+        // 没有存储后端时拒绝异步受理。B2 的 API 也可将任务交给另一实例的校验线程。
         const char* root = std::getenv("MCD_UPLOAD_DIR");
         if (!remote_storage() && (!root || !*root)) return answer(k503ServiceUnavailable, "STORAGE_UNAVAILABLE");
         auto status = complete_upload(target, digest, revision);

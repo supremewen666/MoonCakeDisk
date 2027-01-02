@@ -1,0 +1,6 @@
+# 本机已有 MinIO 时，不拉取 origin 镜像。宿主进程的生命周期由外层实验脚本管理。
+services:
+  origin:
+    profiles: ["container-origin"]
+  bucket:
+    depends_on: !reset []
